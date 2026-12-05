@@ -74,9 +74,6 @@ assistance, I implemented the API in `main.py` and tested its behavior in
 
 ## Challenges and what I learned
 
-- **Port already in use:** Windows reported that port 8000 could not be opened
-  because an earlier Uvicorn process was still listening there. Stopping that
-  process or using another port resolves the conflict.
 - **Choosing the HTTP method:** I tried opening `/reset` directly in the
   browser and received `405 Method Not Allowed`. The browser address bar sends
   a `GET`, but reset is a `POST`; I can send it through Swagger's **Try it
@@ -86,8 +83,7 @@ assistance, I implemented the API in `main.py` and tested its behavior in
   the example tasks.
 
 This project helped me understand HTTP methods, status codes, request
-validation, and using Swagger UI to test an API. The automated test suite
-passed 14 tests during verification.
+validation, and using Swagger UI to test an API. 
 
 ## Try it with curl
 
