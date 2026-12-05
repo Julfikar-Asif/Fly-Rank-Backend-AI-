@@ -112,3 +112,5 @@ def test_missing_task_returns_404_error_json(client: TestClient) -> None:
     response = client.get("/tasks/99")
     assert response.status_code == 404
     assert response.json() == {"error": "Task 99 not found"}
+
+    
