@@ -95,10 +95,13 @@ curl.exe -i -X POST http://localhost:8000/tasks `
   -d '{"title":"Buy milk"}'
 ```
 
-Expected response:
+Output:
 
 ```text
 HTTP/1.1 201 Created
+date: Sat, 05 Dec 2026 18:13:01 GMT
+server: uvicorn
+content-length: 40
 content-type: application/json
 
 {"id":4,"title":"Buy milk","done":false}
