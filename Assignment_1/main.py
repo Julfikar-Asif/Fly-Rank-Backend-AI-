@@ -215,3 +215,4 @@ def delete_task(task_id: int) -> Response:
     task = find_task(task_id)
     tasks.remove(task)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
