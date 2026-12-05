@@ -211,6 +211,7 @@ def update_task(task_id: int, updates: TaskUpdate) -> Task:
     summary="Delete a task",
     responses={404: {"description": "Task not found"}},
 )
+
 def delete_task(task_id: int) -> Response:
     task = find_task(task_id)
     tasks.remove(task)

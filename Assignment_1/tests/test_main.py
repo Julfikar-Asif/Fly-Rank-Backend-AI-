@@ -80,6 +80,7 @@ def test_full_task_crud_cycle(client: TestClient) -> None:
     created = client.post("/tasks", json={"title": "Buy milk"})
     assert created.status_code == 201
     assert created.json() == {"id": 4, "title": "Buy milk", "done": False}
+    
 
     updated = client.put("/tasks/4", json={"done": True})
     assert updated.status_code == 200
