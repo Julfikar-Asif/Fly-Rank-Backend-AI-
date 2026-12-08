@@ -28,8 +28,29 @@ Open <http://127.0.0.1:8000/docs> for Swagger UI or
 Supabase Auth's health endpoint before initializing the client. A failed
 connection or invalid response prevents the server from starting.
 
-Run the Stage 0 tests with:
+Run the tests with:
 
 ```powershell
 python -m pytest
 ```
+
+## Stage 1: Sign up and log in
+
+Start the server, then try these requests in Swagger UI at
+<http://127.0.0.1:8000/docs> or in PowerShell with `curl.exe`:
+
+```powershell
+curl.exe -i -X POST http://127.0.0.1:8000/auth/signup `
+  -H "Content-Type: application/json" `
+  -d '{"email":"you@example.com","password":"choose-a-strong-password"}'
+
+curl.exe -i -X POST http://127.0.0.1:8000/auth/login `
+  -H "Content-Type: application/json" `
+  -d '{"email":"you@example.com","password":"choose-a-strong-password"}'
+```
+
+Signup returns `201` and the Supabase user object. If email confirmation is
+enabled in Supabase, confirm the signup email before logging in. Login returns
+`200` with the user and access/refresh tokens. Treat both tokens as secrets;
+do not paste or commit them. Missing or blank fields return `400`; invalid
+credentials return `401`.
