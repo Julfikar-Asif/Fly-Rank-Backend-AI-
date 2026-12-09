@@ -41,9 +41,8 @@ py -3 -m venv .venv
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Edit `.env` with your Supabase Project URL and publishable (or legacy anon)
-key. Never use a service-role key in this app or commit `.env`; it is excluded
-by `.gitignore`.
+Edit `.env` with the Project URL and publishable (or legacy anon) key from
+Supabase. Never put a secret/service-role key in this app or commit `.env`.
 
 Install the packages and start the server:
 
