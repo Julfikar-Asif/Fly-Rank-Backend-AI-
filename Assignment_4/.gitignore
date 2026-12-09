@@ -1,3 +1,4 @@
+# Keep local credentials and generated Python/test files out of Git.
 .env
 .venv/
 __pycache__/

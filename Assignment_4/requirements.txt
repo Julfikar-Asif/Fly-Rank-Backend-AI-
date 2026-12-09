@@ -1,5 +1,8 @@
+# Web framework and local ASGI development server.
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30,<1.0
+
+# Supabase client, .env configuration loader, and HTTP client for the startup check.
 supabase>=2.0,<3.0
 python-dotenv>=1.0,<2.0
 httpx>=0.27,<1.0

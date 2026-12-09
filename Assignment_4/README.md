@@ -1,11 +1,39 @@
 # Assignment 4: Supabase authentication API
 
-Stage 0 sets up a local FastAPI server and initializes the Supabase Python
-client. The `.env` file contains local settings and is excluded from Git.
+## Project overview
+
+A learning project that builds a FastAPI authentication API backed by Supabase
+Auth. Supabase manages account registration, password verification, and
+JWT-based sessions. Protected routes verify the caller's access token before
+returning user information or handling logout.
+
+## API reference
+
+| Method | Endpoint | Authentication | Purpose | Success |
+| --- | --- | --- | --- | --- |
+| GET | `/health` | None | Check that the API started with Supabase configured | 200 |
+| POST | `/auth/signup` | None | Register with an email and password | 201 |
+| POST | `/auth/login` | None | Authenticate and return access/refresh tokens | 200 |
+| POST | `/auth/logout` | Bearer access token | Sign out the authenticated session | 204 |
+| GET | `/public/info` | None | Return public information | 200 |
+| GET | `/protected/profile` | Bearer access token | Return the authenticated user's ID, email, and creation time | 200 |
+| GET | `/protected/dashboard` | Bearer access token | Return the protected dashboard response | 200 |
+
+Protected routes return `401` if the token is missing, malformed, invalid, or
+expired. A temporary Supabase authentication-service failure returns `502`.
+The interactive API reference is generated at `/docs`.
 
 ## Setup on Windows PowerShell
 
-From this directory:
+Clone the public repository, then enter the Assignment 4 folder:
+
+```powershell
+git clone https://github.com/Julfikar-Asif/Fly-Rank-Backend-AI-.git
+cd .\Fly-Rank-Backend-AI-\Assignment_4
+```
+
+Use Python 3.10 or newer. From the Assignment 4 folder, create and activate a
+virtual environment:
 
 ```powershell
 py -3 -m venv .venv
@@ -13,8 +41,9 @@ py -3 -m venv .venv
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Edit `.env` with the Project URL and publishable (or legacy anon) key from
-Supabase. Never put a secret/service-role key in this app or commit `.env`.
+Edit `.env` with your Supabase Project URL and publishable (or legacy anon)
+key. Never use a service-role key in this app or commit `.env`; it is excluded
+by `.gitignore`.
 
 Install the packages and start the server:
 

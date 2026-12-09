@@ -1,2 +1,3 @@
+# Include runtime dependencies plus pytest for running the automated tests.
 -r requirements.txt
 pytest>=8.0,<9.0
