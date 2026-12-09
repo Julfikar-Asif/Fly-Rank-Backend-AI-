@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from supabase import AuthApiError
+from supabase import AuthApiError, AuthRetryableError
 
 import main
 
@@ -10,6 +10,10 @@ import main
 # These small fakes stand in for Supabase so tests stay fast and never call
 # the real service or require real user accounts.
 class FakeUser:
+    id = "user-123"
+    email = "learner@example.com"
+    created_at = "2026-12-01T10:00:00Z"
+
     def model_dump(self, **kwargs) -> dict[str, str]:
         return {"id": "user-123", "email": "learner@example.com"}
 
@@ -23,13 +27,18 @@ class FakeAuth:
         signup_error=None,
         login_result=None,
         login_error=None,
+        get_user_result=None,
+        get_user_error=None,
     ):
         self.signup_result = signup_result
         self.signup_error = signup_error
         self.login_result = login_result
         self.login_error = login_error
+        self.get_user_result = get_user_result
+        self.get_user_error = get_user_error
         self.signup_credentials = None
         self.login_credentials = None
+        self.verified_token = None
 
     def sign_up(self, credentials):
         # Save the input so tests can confirm the API passed it to Supabase.
@@ -43,6 +52,13 @@ class FakeAuth:
         if self.login_error:
             raise self.login_error
         return self.login_result
+
+    def get_user(self, token):
+        # Record the exact token passed to Supabase's verification method.
+        self.verified_token = token
+        if self.get_user_error:
+            raise self.get_user_error
+        return self.get_user_result
 
 
 def create_test_client(monkeypatch, auth: FakeAuth) -> TestClient:
@@ -208,8 +224,12 @@ def test_protected_profile_rejects_missing_or_malformed_headers(
     assert response.json() == {"error": "Access token required"}
 
 
-def test_protected_profile_accepts_bearer_header_format(monkeypatch) -> None:
-    with create_test_client(monkeypatch, FakeAuth()) as client:
+def test_protected_profile_verifies_token_and_returns_safe_user_fields(
+    monkeypatch,
+) -> None:
+    auth = FakeAuth(get_user_result=SimpleNamespace(user=FakeUser()))
+
+    with create_test_client(monkeypatch, auth) as client:
         response = client.get(
             "/protected/profile",
             headers={"Authorization": "Bearer access-token"},
@@ -217,6 +237,41 @@ def test_protected_profile_accepts_bearer_header_format(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert response.json() == {
-        "message": "Welcome to your protected profile.",
-        "access_token_present": True,
+        "id": "user-123",
+        "email": "learner@example.com",
+        "created_at": "2026-12-01T10:00:00Z",
+    }
+    assert auth.verified_token == "access-token"
+
+
+def test_protected_profile_rejects_invalid_token(monkeypatch) -> None:
+    auth = FakeAuth(
+        get_user_error=AuthApiError("Invalid JWT", 401, "bad_jwt")
+    )
+
+    with create_test_client(monkeypatch, auth) as client:
+        response = client.get(
+            "/protected/profile",
+            headers={"Authorization": "Bearer tampered-token"},
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {"error": "Invalid or expired token"}
+    assert auth.verified_token == "tampered-token"
+
+
+def test_protected_profile_reports_supabase_outage(monkeypatch) -> None:
+    auth = FakeAuth(
+        get_user_error=AuthRetryableError("Supabase unavailable", 503)
+    )
+
+    with create_test_client(monkeypatch, auth) as client:
+        response = client.get(
+            "/protected/profile",
+            headers={"Authorization": "Bearer access-token"},
+        )
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "error": "Supabase authentication service unavailable",
     }

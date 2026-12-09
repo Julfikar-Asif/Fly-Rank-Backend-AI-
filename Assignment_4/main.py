@@ -223,17 +223,16 @@ def read_public_info() -> dict[str, str]:
     "/protected/profile",
     summary="Read a protected profile",
     responses={
-        401: {"description": "A valid Bearer header with a token is required"},
+        401: {"description": "The access token is missing, invalid, or expired"},
+        502: {"description": "Supabase authentication service unavailable"},
     },
 )
 def read_protected_profile(
+    client: Client = Depends(get_supabase),
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     """
-    Check the Bearer header shape.
-
-    Stage 2 intentionally only confirms that a token was supplied; JWT verification
-    is added in a later stage.
+    Verify the Bearer token with Supabase before returning profile information.
     """
     # Header(...) maps the HTTP Authorization header to this parameter.
     if not authorization:
@@ -250,9 +249,43 @@ def read_protected_profile(
             detail="Access token required",
         )
 
+    try:
+        # Ask Supabase to verify the JWT and retrieve the account it belongs to.
+        response = client.auth.get_user(parts[1])
+    except AuthRetryableError as error:
+        # Do not report a temporary Supabase outage as an invalid user token.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Supabase authentication service unavailable",
+        ) from error
+    except AuthInvalidCredentialsError as error:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+        ) from error
+    except AuthApiError as error:
+        if error.status in {400, 401, 403}:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired token",
+            ) from error
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Supabase authentication service unavailable",
+        ) from error
+
+    if response is None or response.user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+        )
+
+    user = response.user
+    # Return only the profile fields requested; do not expose metadata or tokens.
     return {
-        "message": "Welcome to your protected profile.",
-        "access_token_present": True,
+        "id": user.id,
+        "email": user.email,
+        "created_at": user.created_at,
     }
 
 

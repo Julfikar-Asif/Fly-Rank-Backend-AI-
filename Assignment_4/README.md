@@ -64,15 +64,27 @@ curl.exe -i http://127.0.0.1:8000/public/info
 ```
 
 The protected route requires an `Authorization` header in the form
-`Bearer <token>`. It does not verify the token cryptographically yet:
+`Bearer <token>`. A missing or malformed header returns `401`:
 
 ```powershell
 curl.exe -i http://127.0.0.1:8000/protected/profile
+```
+
+## Stage 3: Verify the access token
+
+Log in and copy the returned `access_token`. The profile endpoint asks Supabase
+to verify it and returns the account ID, email, and creation time:
+
+```powershell
+curl.exe -i -X POST http://127.0.0.1:8000/auth/login `
+  -H "Content-Type: application/json" `
+  -d '{"email":"you@example.com","password":"choose-a-strong-password"}'
 
 curl.exe -i http://127.0.0.1:8000/protected/profile `
-  -H "Authorization: Bearer your-access-token"
+  -H "Authorization: Bearer paste-your-access-token-here"
 ```
 
 A missing or malformed header returns `401` with
-`{"error":"Access token required"}`. A correctly formatted Bearer header
-returns `200` for the unverified profile route.
+`{"error":"Access token required"}`. An invalid or expired token returns `401`
+with `{"error":"Invalid or expired token"}`. The profile response includes only
+the user's ID, email, and account creation time.
