@@ -7,7 +7,7 @@ from typing import AsyncIterator
 import httpx
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -20,6 +20,8 @@ from supabase import (
     create_client,
 )
 
+# Load settings from the .env file beside this script without overriding existing
+# environment variables (useful when the app is deployed with environment config).
 load_dotenv(Path(__file__).with_name(".env"))
 logging.basicConfig(level=logging.INFO)
 
@@ -27,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 class AuthCredentials(BaseModel):
+    # Reject unexpected fields so clients cannot silently send misspelled input.
     model_config = ConfigDict(extra="forbid")
 
     email: str
@@ -35,6 +38,7 @@ class AuthCredentials(BaseModel):
     @field_validator("email")
     @classmethod
     def email_must_not_be_empty(cls, value: str) -> str:
+        # Strip whitespace before checking so "   " is treated as empty.
         value = value.strip()
         if not value:
             raise ValueError("email must not be empty")
@@ -49,10 +53,12 @@ class AuthCredentials(BaseModel):
 
 
 def get_supabase(request: Request) -> Client:
+    # FastAPI dependencies use this helper to share the startup-created client.
     return request.app.state.supabase
 
 
 async def check_supabase_connection(url: str, key: str) -> None:
+    # Check Supabase before accepting requests, and fail startup on network/API errors.
     async with httpx.AsyncClient(timeout=10.0) as http_client:
         response = await http_client.get(
             f"{url.rstrip('/')}/auth/v1/health",
@@ -63,6 +69,7 @@ async def check_supabase_connection(url: str, key: str) -> None:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    # Lifespan code before yield runs once at startup; code after it would run at shutdown.
     supabase_url = os.getenv("SUPABASE_URL")
     supabase_key = os.getenv("SUPABASE_KEY")
     if not supabase_url or not supabase_key:
@@ -76,11 +83,13 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         )
 
     await check_supabase_connection(supabase_url, supabase_key)
+    # Store one client on app.state so route dependencies can reuse it.
     application.state.supabase = create_client(supabase_url, supabase_key)
     logger.info("Server running and connected to Supabase")
     yield
 
 
+# FastAPI uses this object to register routes and generate the /docs interface.
 app = FastAPI(
     title="Assignment 4 - Supabase Auth",
     version="1.0.0",
@@ -93,6 +102,7 @@ app = FastAPI(
 async def handle_invalid_request(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
+    # Convert FastAPI/Pydantic's default 422 response to the assignment's 400 format.
     error = exc.errors()[0]
     location = ".".join(str(part) for part in error["loc"] if part != "body")
     message = error["msg"]
@@ -102,6 +112,7 @@ async def handle_invalid_request(
 
 @app.exception_handler(HTTPException)
 async def handle_http_error(request: Request, exc: HTTPException) -> JSONResponse:
+    # Keep route errors consistent by returning a JSON object with an "error" key.
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": str(exc.detail)},
@@ -111,6 +122,7 @@ async def handle_http_error(request: Request, exc: HTTPException) -> JSONRespons
 
 @app.get("/health", summary="Check API setup")
 def read_health(request: Request) -> dict[str, str]:
+    # This route confirms startup initialized the Supabase client.
     client: Client = request.app.state.supabase
     return {
         "status": "ok",
@@ -128,11 +140,14 @@ def sign_up(
     credentials: AuthCredentials,
     client: Client = Depends(get_supabase),
 ) -> dict[str, object]:
+    # Depends(get_supabase) gives this route the shared client; Supabase handles
+    # password storage and account creation rather than this API storing passwords.
     try:
         response = client.auth.sign_up(
             {"email": credentials.email, "password": credentials.password}
         )
     except AuthRetryableError as error:
+        # A temporary upstream failure is different from invalid user input.
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Supabase authentication service unavailable",
@@ -144,6 +159,7 @@ def sign_up(
         ) from error
 
     if response.user is None:
+        # Treat an unexpected/missing upstream result as a server-side failure.
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Supabase did not return a user",
@@ -163,6 +179,7 @@ def log_in(
     credentials: AuthCredentials,
     client: Client = Depends(get_supabase),
 ) -> dict[str, object]:
+    # Supabase checks the credentials and returns a user session containing JWTs.
     try:
         response = client.auth.sign_in_with_password(
             {"email": credentials.email, "password": credentials.password}
@@ -184,6 +201,8 @@ def log_in(
             detail="Supabase did not return a login session",
         )
     return {
+        # The access token is sent on protected requests; the refresh token can be
+        # used by clients to obtain a replacement access token.
         "user": response.user.model_dump(mode="json", exclude_none=True),
         "access_token": response.session.access_token,
         "refresh_token": response.session.refresh_token,
@@ -191,7 +210,54 @@ def log_in(
     }
 
 
+@app.get(
+    "/public/info",
+    summary="Read public information",
+)
+def read_public_info() -> dict[str, str]:
+    """Return public content without requiring an Authorization header."""
+    return {"message": "Welcome stranger! This info is public."}
+
+
+@app.get(
+    "/protected/profile",
+    summary="Read a protected profile",
+    responses={
+        401: {"description": "A valid Bearer header with a token is required"},
+    },
+)
+def read_protected_profile(
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """
+    Check the Bearer header shape.
+
+    Stage 2 intentionally only confirms that a token was supplied; JWT verification
+    is added in a later stage.
+    """
+    # Header(...) maps the HTTP Authorization header to this parameter.
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token required",
+        )
+
+    # A Bearer header must contain exactly a scheme and a non-empty token.
+    parts = authorization.strip().split()
+    if len(parts) != 2 or parts[0].casefold() != "bearer" or not parts[1]:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token required",
+        )
+
+    return {
+        "message": "Welcome to your protected profile.",
+        "access_token_present": True,
+    }
+
+
 if __name__ == "__main__":
+    # Allow `python main.py` for local development; PORT can override 8000.
     uvicorn.run(
         "main:app",
         host="127.0.0.1",

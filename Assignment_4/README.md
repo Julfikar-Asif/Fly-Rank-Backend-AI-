@@ -54,3 +54,25 @@ enabled in Supabase, confirm the signup email before logging in. Login returns
 `200` with the user and access/refresh tokens. Treat both tokens as secrets;
 do not paste or commit them. Missing or blank fields return `400`; invalid
 credentials return `401`.
+
+## Stage 2: Public and protected gates
+
+The public route is available without authentication:
+
+```powershell
+curl.exe -i http://127.0.0.1:8000/public/info
+```
+
+The protected route requires an `Authorization` header in the form
+`Bearer <token>`. It does not verify the token cryptographically yet:
+
+```powershell
+curl.exe -i http://127.0.0.1:8000/protected/profile
+
+curl.exe -i http://127.0.0.1:8000/protected/profile `
+  -H "Authorization: Bearer your-access-token"
+```
+
+A missing or malformed header returns `401` with
+`{"error":"Access token required"}`. A correctly formatted Bearer header
+returns `200` for the unverified profile route.

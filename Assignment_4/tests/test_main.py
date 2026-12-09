@@ -7,12 +7,15 @@ from supabase import AuthApiError
 import main
 
 
+# These small fakes stand in for Supabase so tests stay fast and never call
+# the real service or require real user accounts.
 class FakeUser:
     def model_dump(self, **kwargs) -> dict[str, str]:
         return {"id": "user-123", "email": "learner@example.com"}
 
 
 class FakeAuth:
+    # Test responses and errors can be selected per test.
     def __init__(
         self,
         *,
@@ -29,6 +32,7 @@ class FakeAuth:
         self.login_credentials = None
 
     def sign_up(self, credentials):
+        # Save the input so tests can confirm the API passed it to Supabase.
         self.signup_credentials = credentials
         if self.signup_error:
             raise self.signup_error
@@ -42,6 +46,8 @@ class FakeAuth:
 
 
 def create_test_client(monkeypatch, auth: FakeAuth) -> TestClient:
+    # Provide test-only settings and replace external Supabase/network calls.
+    # monkeypatch restores these changes after each test.
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setenv("SUPABASE_KEY", "sb_publishable_test-key")
 
@@ -57,6 +63,7 @@ def create_test_client(monkeypatch, auth: FakeAuth) -> TestClient:
     return TestClient(main.app)
 
 
+# Check the normal response and status for each API behavior.
 def test_health_reports_initialized_supabase_client(monkeypatch) -> None:
     with create_test_client(monkeypatch, FakeAuth()) as client:
         response = client.get("/health")
@@ -106,6 +113,7 @@ def test_signup_returns_supabase_auth_error(monkeypatch) -> None:
     ],
 )
 def test_signup_rejects_missing_or_empty_credentials(monkeypatch, payload) -> None:
+    # Each payload covers a different way a required signup field can be invalid.
     with create_test_client(monkeypatch, FakeAuth()) as client:
         response = client.post("/auth/signup", json=payload)
 
@@ -160,6 +168,7 @@ def test_login_rejects_invalid_supabase_credentials(monkeypatch) -> None:
 def test_startup_fails_when_supabase_configuration_is_missing(
     monkeypatch,
 ) -> None:
+    # Startup should fail fast rather than running with an unusable Supabase client.
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
 
@@ -168,3 +177,46 @@ def test_startup_fails_when_supabase_configuration_is_missing(
             raise AssertionError("Startup should fail without Supabase settings")
     except RuntimeError as error:
         assert "SUPABASE_URL, SUPABASE_KEY" in str(error)
+
+
+def test_public_info_is_available_without_authentication(monkeypatch) -> None:
+    with create_test_client(monkeypatch, FakeAuth()) as client:
+        response = client.get("/public/info")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Welcome stranger! This info is public.",
+    }
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [None, "", "Bearer", "Basic access-token", "Bearer token extra"],
+)
+def test_protected_profile_rejects_missing_or_malformed_headers(
+    monkeypatch,
+    authorization,
+) -> None:
+    # The route requires exactly "Bearer <token>" at this stage; it does not yet
+    # check whether the token is a valid JWT.
+    headers = {} if authorization is None else {"Authorization": authorization}
+
+    with create_test_client(monkeypatch, FakeAuth()) as client:
+        response = client.get("/protected/profile", headers=headers)
+
+    assert response.status_code == 401
+    assert response.json() == {"error": "Access token required"}
+
+
+def test_protected_profile_accepts_bearer_header_format(monkeypatch) -> None:
+    with create_test_client(monkeypatch, FakeAuth()) as client:
+        response = client.get(
+            "/protected/profile",
+            headers={"Authorization": "Bearer access-token"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Welcome to your protected profile.",
+        "access_token_present": True,
+    }
