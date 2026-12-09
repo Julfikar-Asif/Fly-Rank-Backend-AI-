@@ -29,6 +29,7 @@ class FakeAuth:
         login_error=None,
         get_user_result=None,
         get_user_error=None,
+        logout_error=None,
     ):
         self.signup_result = signup_result
         self.signup_error = signup_error
@@ -36,9 +37,13 @@ class FakeAuth:
         self.login_error = login_error
         self.get_user_result = get_user_result
         self.get_user_error = get_user_error
+        self.logout_error = logout_error
         self.signup_credentials = None
         self.login_credentials = None
         self.verified_token = None
+        self.signed_out_token = None
+        # The production SDK exposes token-specific sign-out under auth.admin.
+        self.admin = self
 
     def sign_up(self, credentials):
         # Save the input so tests can confirm the API passed it to Supabase.
@@ -59,6 +64,11 @@ class FakeAuth:
         if self.get_user_error:
             raise self.get_user_error
         return self.get_user_result
+
+    def sign_out(self, token):
+        self.signed_out_token = token
+        if self.logout_error:
+            raise self.logout_error
 
 
 def create_test_client(monkeypatch, auth: FakeAuth) -> TestClient:
@@ -213,8 +223,7 @@ def test_protected_profile_rejects_missing_or_malformed_headers(
     monkeypatch,
     authorization,
 ) -> None:
-    # The route requires exactly "Bearer <token>" at this stage; it does not yet
-    # check whether the token is a valid JWT.
+    # Malformed headers are rejected before the shared verification dependency runs.
     headers = {} if authorization is None else {"Authorization": authorization}
 
     with create_test_client(monkeypatch, FakeAuth()) as client:
@@ -269,6 +278,84 @@ def test_protected_profile_reports_supabase_outage(monkeypatch) -> None:
         response = client.get(
             "/protected/profile",
             headers={"Authorization": "Bearer access-token"},
+        )
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "error": "Supabase authentication service unavailable",
+    }
+
+
+def test_protected_dashboard_uses_shared_token_verification(monkeypatch) -> None:
+    auth = FakeAuth(get_user_result=SimpleNamespace(user=FakeUser()))
+
+    with create_test_client(monkeypatch, auth) as client:
+        response = client.get(
+            "/protected/dashboard",
+            headers={"Authorization": "Bearer dashboard-token"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Welcome to the protected dashboard.",
+        "user_id": "user-123",
+    }
+    assert auth.verified_token == "dashboard-token"
+
+
+def test_protected_dashboard_rejects_invalid_token(monkeypatch) -> None:
+    auth = FakeAuth(
+        get_user_error=AuthApiError("Invalid JWT", 401, "bad_jwt")
+    )
+
+    with create_test_client(monkeypatch, auth) as client:
+        response = client.get(
+            "/protected/dashboard",
+            headers={"Authorization": "Bearer invalid-token"},
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {"error": "Invalid or expired token"}
+
+
+def test_logout_revokes_verified_request_token_and_returns_no_content(
+    monkeypatch,
+) -> None:
+    auth = FakeAuth(get_user_result=SimpleNamespace(user=FakeUser()))
+
+    with create_test_client(monkeypatch, auth) as client:
+        response = client.post(
+            "/auth/logout",
+            headers={"Authorization": "Bearer logout-token"},
+        )
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert auth.verified_token == "logout-token"
+    assert auth.signed_out_token == "logout-token"
+
+
+def test_logout_requires_a_verified_token(monkeypatch) -> None:
+    auth = FakeAuth()
+
+    with create_test_client(monkeypatch, auth) as client:
+        response = client.post("/auth/logout")
+
+    assert response.status_code == 401
+    assert response.json() == {"error": "Access token required"}
+    assert auth.signed_out_token is None
+
+
+def test_logout_reports_supabase_failure(monkeypatch) -> None:
+    auth = FakeAuth(
+        get_user_result=SimpleNamespace(user=FakeUser()),
+        logout_error=AuthRetryableError("Supabase unavailable", 503),
+    )
+
+    with create_test_client(monkeypatch, auth) as client:
+        response = client.post(
+            "/auth/logout",
+            headers={"Authorization": "Bearer logout-token"},
         )
 
     assert response.status_code == 502

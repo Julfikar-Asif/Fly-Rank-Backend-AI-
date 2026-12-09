@@ -88,3 +88,24 @@ A missing or malformed header returns `401` with
 `{"error":"Access token required"}`. An invalid or expired token returns `401`
 with `{"error":"Invalid or expired token"}`. The profile response includes only
 the user's ID, email, and account creation time.
+
+## Stage 4: Reusable protection and logout
+
+The profile and dashboard routes share a FastAPI dependency that parses the
+Bearer header and verifies the token with Supabase before either route runs:
+
+```powershell
+curl.exe -i http://127.0.0.1:8000/protected/dashboard `
+  -H "Authorization: Bearer paste-your-access-token-here"
+```
+
+Log out by sending the same access token to the protected logout route:
+
+```powershell
+curl.exe -i -X POST http://127.0.0.1:8000/auth/logout `
+  -H "Authorization: Bearer paste-your-access-token-here"
+```
+
+Successful logout returns `204` with no response body. Supabase revokes the
+session's refresh tokens; an already-issued access token may remain valid until
+its expiry because JWT access tokens cannot be revoked immediately.

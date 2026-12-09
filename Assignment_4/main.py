@@ -1,6 +1,7 @@
 import logging
 import os
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -9,7 +10,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, field_validator
 from supabase import (
     AuthApiError,
@@ -19,6 +20,7 @@ from supabase import (
     Client,
     create_client,
 )
+from supabase_auth.types import User
 
 # Load settings from the .env file beside this script without overriding existing
 # environment variables (useful when the app is deployed with environment config).
@@ -52,9 +54,69 @@ class AuthCredentials(BaseModel):
         return value
 
 
+@dataclass(frozen=True)
+class AuthenticatedUser:
+    """A verified Supabase user and the access token used to authenticate."""
+
+    user: User
+    access_token: str
+
+
 def get_supabase(request: Request) -> Client:
     # FastAPI dependencies use this helper to share the startup-created client.
     return request.app.state.supabase
+
+
+def get_authenticated_user(
+    authorization: str | None = Header(default=None),
+    client: Client = Depends(get_supabase),
+) -> AuthenticatedUser:
+    """Require a Bearer token and verify it once for any protected route."""
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token required",
+        )
+
+    parts = authorization.strip().split()
+    if len(parts) != 2 or parts[0].casefold() != "bearer" or not parts[1]:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token required",
+        )
+
+    access_token = parts[1]
+    try:
+        # Supabase validates the JWT and returns the account linked to it.
+        response = client.auth.get_user(access_token)
+    except AuthRetryableError as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Supabase authentication service unavailable",
+        ) from error
+    except AuthInvalidCredentialsError as error:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+        ) from error
+    except AuthApiError as error:
+        if error.status in {400, 401, 403}:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired token",
+            ) from error
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Supabase authentication service unavailable",
+        ) from error
+
+    if response is None or response.user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+        )
+
+    return AuthenticatedUser(user=response.user, access_token=access_token)
 
 
 async def check_supabase_connection(url: str, key: str) -> None:
@@ -228,32 +290,53 @@ def read_public_info() -> dict[str, str]:
     },
 )
 def read_protected_profile(
-    client: Client = Depends(get_supabase),
-    authorization: str | None = Header(default=None),
+    authenticated: AuthenticatedUser = Depends(get_authenticated_user),
 ) -> dict[str, object]:
-    """
-    Verify the Bearer token with Supabase before returning profile information.
-    """
-    # Header(...) maps the HTTP Authorization header to this parameter.
-    if not authorization:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Access token required",
-        )
+    # This route runs only after get_authenticated_user has verified the token.
+    user = authenticated.user
+    # Return only the profile fields requested; do not expose metadata or tokens.
+    return {
+        "id": user.id,
+        "email": user.email,
+        "created_at": user.created_at,
+    }
 
-    # A Bearer header must contain exactly a scheme and a non-empty token.
-    parts = authorization.strip().split()
-    if len(parts) != 2 or parts[0].casefold() != "bearer" or not parts[1]:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Access token required",
-        )
 
+@app.get(
+    "/protected/dashboard",
+    summary="Read the protected dashboard",
+    responses={
+        401: {"description": "A valid Bearer token is required"},
+        502: {"description": "Supabase authentication service unavailable"},
+    },
+)
+def read_protected_dashboard(
+    authenticated: AuthenticatedUser = Depends(get_authenticated_user),
+) -> dict[str, str]:
+    # This second protected route demonstrates that the same dependency is reusable.
+    return {
+        "message": "Welcome to the protected dashboard.",
+        "user_id": authenticated.user.id,
+    }
+
+
+@app.post(
+    "/auth/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Log out the authenticated user",
+    responses={
+        401: {"description": "A valid Bearer token is required"},
+        502: {"description": "Supabase authentication service unavailable"},
+    },
+)
+def log_out(
+    authenticated: AuthenticatedUser = Depends(get_authenticated_user),
+    client: Client = Depends(get_supabase),
+) -> Response:
     try:
-        # Ask Supabase to verify the JWT and retrieve the account it belongs to.
-        response = client.auth.get_user(parts[1])
+        # Use the request's verified JWT instead of a session stored on the shared client.
+        client.auth.admin.sign_out(authenticated.access_token)
     except AuthRetryableError as error:
-        # Do not report a temporary Supabase outage as an invalid user token.
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Supabase authentication service unavailable",
@@ -264,6 +347,9 @@ def read_protected_profile(
             detail="Invalid or expired token",
         ) from error
     except AuthApiError as error:
+        if error.status == 404:
+            # Supabase treats an already-removed session as successfully signed out.
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
         if error.status in {400, 401, 403}:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -274,19 +360,7 @@ def read_protected_profile(
             detail="Supabase authentication service unavailable",
         ) from error
 
-    if response is None or response.user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
-        )
-
-    user = response.user
-    # Return only the profile fields requested; do not expose metadata or tokens.
-    return {
-        "id": user.id,
-        "email": user.email,
-        "created_at": user.created_at,
-    }
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 if __name__ == "__main__":
