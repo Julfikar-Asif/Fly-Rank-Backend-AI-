@@ -109,3 +109,16 @@ curl.exe -i -X POST http://127.0.0.1:8000/auth/logout `
 Successful logout returns `204` with no response body. Supabase revokes the
 session's refresh tokens; an already-issued access token may remain valid until
 its expiry because JWT access tokens cannot be revoked immediately.
+
+## Stage 5: Swagger UI bearer authorization
+
+Open <http://127.0.0.1:8000/docs>. Protected routes show a lock icon, and the
+**Authorize** button lets you enter a Supabase access token. Paste only the
+token value (not the `Bearer ` prefix), authorize, then use **Try it out** on
+`/protected/profile` or `/protected/dashboard`.
+
+The same HTTP Bearer security scheme is declared in OpenAPI for the profile,
+dashboard, and logout routes. Requests without a token still receive the API's
+`401` JSON error.
+
+![Swagger UI showing the API routes and protected-route lock icons](./docs/swagger-ui.png)

@@ -318,6 +318,26 @@ def test_protected_dashboard_rejects_invalid_token(monkeypatch) -> None:
     assert response.json() == {"error": "Invalid or expired token"}
 
 
+def test_openapi_marks_protected_routes_with_bearer_auth(monkeypatch) -> None:
+    with create_test_client(monkeypatch, FakeAuth()) as client:
+        schema = client.get("/openapi.json").json()
+
+    assert schema["components"]["securitySchemes"]["BearerAuth"] == {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Enter your Supabase access token.",
+    }
+    for path in (
+        "/protected/profile",
+        "/protected/dashboard",
+        "/auth/logout",
+    ):
+        assert schema["paths"][path]["get" if path != "/auth/logout" else "post"][
+            "security"
+        ] == [{"BearerAuth": []}]
+
+
 def test_logout_revokes_verified_request_token_and_returns_no_content(
     monkeypatch,
 ) -> None:

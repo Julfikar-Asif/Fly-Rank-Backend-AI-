@@ -8,9 +8,10 @@ from typing import AsyncIterator
 import httpx
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, field_validator
 from supabase import (
     AuthApiError,
@@ -62,30 +63,41 @@ class AuthenticatedUser:
     access_token: str
 
 
+# FastAPI uses this scheme to show the Swagger Authorize button and route locks.
+# auto_error=False lets the dependency below keep returning the API's 401 JSON.
+bearer_auth = HTTPBearer(
+    scheme_name="BearerAuth",
+    bearerFormat="JWT",
+    description="Enter your Supabase access token.",
+    auto_error=False,
+)
+
+
 def get_supabase(request: Request) -> Client:
     # FastAPI dependencies use this helper to share the startup-created client.
     return request.app.state.supabase
 
 
 def get_authenticated_user(
-    authorization: str | None = Header(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_auth),
     client: Client = Depends(get_supabase),
 ) -> AuthenticatedUser:
     """Require a Bearer token and verify it once for any protected route."""
-    if not authorization:
+    if credentials is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Access token required",
         )
 
-    parts = authorization.strip().split()
-    if len(parts) != 2 or parts[0].casefold() != "bearer" or not parts[1]:
+    access_token = credentials.credentials
+    if not access_token or access_token.strip() != access_token or any(
+        character.isspace() for character in access_token
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Access token required",
         )
 
-    access_token = parts[1]
     try:
         # Supabase validates the JWT and returns the account linked to it.
         response = client.auth.get_user(access_token)
@@ -155,7 +167,10 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="Assignment 4 - Supabase Auth",
     version="1.0.0",
-    description="Authentication API setup using Supabase.",
+    description=(
+        "Authentication API using Supabase. Use the Swagger Authorize button "
+        "to send an access token to protected routes."
+    ),
     lifespan=lifespan,
 )
 
