@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -21,6 +22,7 @@ CACHE_FILE = CACHE_DIR / "catalogue-page-1.html"
 OUTPUT_DIR = PROJECT_DIR / "output"
 BOOKS_FILE = OUTPUT_DIR / "books.json"
 ERRORS_FILE = OUTPUT_DIR / "errors.json"
+RUN_REPORT_FILE = OUTPUT_DIR / "run-report.json"
 CATALOGUE_URL = "https://books.toscrape.com/"
 USER_AGENT = (
     "FlyRankAssignment5/1.0 "
@@ -28,6 +30,7 @@ USER_AGENT = (
 )
 REQUEST_TIMEOUT_SECONDS = 10
 MIN_REQUEST_INTERVAL_SECONDS = 0.5
+RETRY_DELAY_SECONDS = 1.0
 CATALOGUE_PAGE_LIMIT = 3
 PRICE_PATTERN = re.compile(r"^£\s*(\d+(?:\.\d{1,2})?)$")
 
@@ -69,11 +72,42 @@ class BookRecord(BaseModel):
         return value
 
 
+@dataclass
+class RunStats:
+    """Counters and timing details collected for the final run report."""
+
+    started_at: str = field(default_factory=lambda: current_utc_timestamp())
+    started_monotonic: float = field(default_factory=time.monotonic)
+    pages_fetched: int = 0
+    cache_hits: int = 0
+    retries: int = 0
+    valid_records: int = 0
+    invalid_records: int = 0
+    failed_page_details: list[dict[str, str]] = field(default_factory=list)
+
+    def record_failure(self, url: str, reason: str) -> None:
+        """Log a skipped page and retain its URL and failure reason."""
+        print(f"FAILED: {url}: {reason}")
+        self.failed_page_details.append({"url": url, "reason": reason})
+
+
+def current_utc_timestamp() -> str:
+    """Return a consistent ISO 8601 UTC timestamp for provenance."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace(
+        "+00:00", "Z"
+    )
+
+
 class PageCache:
     """Fetch catalogue pages once and reuse their saved HTML on later runs."""
 
-    def __init__(self, cache_dir: Path = CACHE_DIR) -> None:
+    def __init__(
+        self,
+        cache_dir: Path = CACHE_DIR,
+        stats: RunStats | None = None,
+    ) -> None:
         self.cache_dir = cache_dir
+        self.stats = stats
         self.last_request_finished: float | None = None
 
     def fetch(
@@ -101,6 +135,8 @@ class PageCache:
             # Cached pages are local reads, so they do not need a network delay.
             html = page_cache.read_bytes()
             print(f"CACHE HIT: {page_cache}")
+            if self.stats is not None:
+                self.stats.cache_hits += 1
             if timestamp_cache.exists():
                 fetched_at = timestamp_cache.read_text(encoding="utf-8")
             else:
@@ -108,46 +144,69 @@ class PageCache:
                 fetched_at = current_utc_timestamp()
                 timestamp_cache.write_text(fetched_at, encoding="utf-8")
         else:
-            if self.last_request_finished is not None:
-                # Wait after the previous live request before contacting the site again.
-                elapsed = time.monotonic() - self.last_request_finished
-                remaining = MIN_REQUEST_INTERVAL_SECONDS - elapsed
-                if remaining > 0:
-                    time.sleep(remaining)
-
-            print(f"FETCH: {url}")
-            response = requests.get(
-                url,
-                headers={"User-Agent": USER_AGENT},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-            # Record the completed request even if its status is an error.
-            self.last_request_finished = time.monotonic()
-
-            # Only successful catalogue pages are valid input for the parser.
-            if response.status_code != 200:
-                raise requests.HTTPError(
-                    f"Expected HTTP 200 from {url}; "
-                    f"received HTTP {response.status_code}",
-                    response=response,
-                )
+            response = self._request_page(url)
 
             html = response.content
             fetched_at = current_utc_timestamp()
             page_cache.parent.mkdir(parents=True, exist_ok=True)
             page_cache.write_bytes(html)
             timestamp_cache.write_text(fetched_at, encoding="utf-8")
+            if self.stats is not None:
+                self.stats.pages_fetched += 1
 
         # Report size without dumping the page markup into the terminal.
         print(f"Response size: {len(html)} bytes")
         return html, fetched_at
 
+    def _request_page(self, url: str) -> requests.Response:
+        """Request once, retrying a timeout or 5xx response one time."""
+        for attempt in range(2):
+            if self.last_request_finished is not None:
+                # Apply the same minimum spacing to original requests and retries.
+                elapsed = time.monotonic() - self.last_request_finished
+                remaining = MIN_REQUEST_INTERVAL_SECONDS - elapsed
+                if remaining > 0:
+                    time.sleep(remaining)
 
-def current_utc_timestamp() -> str:
-    """Return a consistent ISO 8601 UTC timestamp for provenance."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace(
-        "+00:00", "Z"
-    )
+            print(f"FETCH: {url}")
+            try:
+                response = requests.get(
+                    url,
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
+            except requests.Timeout:
+                self.last_request_finished = time.monotonic()
+                if attempt == 0:
+                    self._wait_before_retry(url, "request timed out")
+                    continue
+                raise
+
+            # Count time from the end of the network request, including failures.
+            self.last_request_finished = time.monotonic()
+            if 500 <= response.status_code <= 599 and attempt == 0:
+                self._wait_before_retry(
+                    url, f"server returned HTTP {response.status_code}"
+                )
+                continue
+
+            if response.status_code != 200:
+                # In particular, do not retry 403 or 404 responses.
+                raise requests.HTTPError(
+                    f"Expected HTTP 200 from {url}; "
+                    f"received HTTP {response.status_code}",
+                    response=response,
+                )
+            return response
+
+        raise RuntimeError(f"Request retry loop ended unexpectedly for {url}")
+
+    def _wait_before_retry(self, url: str, reason: str) -> None:
+        """Log and delay before the single permitted retry."""
+        print(f"RETRY: {url}: {reason}; trying once more")
+        if self.stats is not None:
+            self.stats.retries += 1
+        time.sleep(RETRY_DELAY_SECONDS)
 
 
 def fetch_catalogue_page(cache_file: Path = CACHE_FILE) -> bytes:
@@ -180,14 +239,22 @@ def discover_book_urls(cache_dir: Path = CACHE_DIR) -> list[str]:
 def discover_book_entries(
     cache_dir: Path = CACHE_DIR,
     page_cache: PageCache | None = None,
+    stats: RunStats | None = None,
 ) -> list[tuple[str, str]]:
     """Return each unique product URL with the catalogue page it came from."""
-    cache = page_cache or PageCache(cache_dir)
+    run_stats = stats or (page_cache.stats if page_cache else None)
+    cache = page_cache or PageCache(cache_dir, run_stats)
     current_url = CATALOGUE_URL
     discovered_entries: list[tuple[str, str]] = []
 
     for page_number in range(1, CATALOGUE_PAGE_LIMIT + 1):
-        html = cache.fetch(current_url, page_number)
+        try:
+            html = cache.fetch(current_url, page_number)
+        except requests.RequestException as error:
+            if run_stats is None:
+                raise
+            run_stats.record_failure(current_url, str(error))
+            break
         page_book_urls, next_url = parse_catalogue_page(html, current_url)
         discovered_entries.extend(
             (product_url, current_url) for product_url in page_book_urls
@@ -196,9 +263,11 @@ def discover_book_entries(
         # Stop exactly at the requested page limit; don't follow page four.
         if page_number < CATALOGUE_PAGE_LIMIT:
             if next_url is None:
-                raise ValueError(
-                    f"Catalogue page {page_number} has no next-page link"
-                )
+                reason = f"catalogue page {page_number} has no next-page link"
+                if run_stats is None:
+                    raise ValueError(reason)
+                run_stats.record_failure(current_url, reason)
+                break
             current_url = next_url
 
     # Keep the first source page for each URL and preserve discovery order.
@@ -273,17 +342,26 @@ def extract_book_details(
     entries: list[tuple[str, str]],
     cache_dir: Path = CACHE_DIR,
     page_cache: PageCache | None = None,
+    stats: RunStats | None = None,
 ) -> list[dict[str, str | None]]:
     """Fetch/cache every product page and return its raw record."""
-    cache = page_cache or PageCache(cache_dir)
+    run_stats = stats or (page_cache.stats if page_cache else None)
+    cache = page_cache or PageCache(cache_dir, run_stats)
     active_cache_dir = cache.cache_dir
     records = []
     for book_number, (product_url, source_page) in enumerate(entries, start=1):
-        html, fetched_at = cache.fetch_with_timestamp(
-            product_url,
-            book_number,
-            detail_cache_path(active_cache_dir, product_url),
-        )
+        try:
+            html, fetched_at = cache.fetch_with_timestamp(
+                product_url,
+                book_number,
+                detail_cache_path(active_cache_dir, product_url),
+            )
+        except requests.RequestException as error:
+            if run_stats is not None:
+                run_stats.record_failure(product_url, str(error))
+            else:
+                print(f"FAILED: {product_url}: {error}")
+            continue
         records.append(
             parse_book_detail(html, product_url, source_page, fetched_at)
         )
@@ -359,22 +437,62 @@ def write_json_outputs(
     return books_file, errors_file
 
 
+def write_run_report(
+    stats: RunStats,
+    output_dir: Path = OUTPUT_DIR,
+) -> Path:
+    """Write an honest summary of network, cache, validation, and failure counts."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report_file = output_dir / "run-report.json"
+    report = {
+        "started_at": stats.started_at,
+        "duration_seconds": round(time.monotonic() - stats.started_monotonic, 3),
+        "pages_fetched": stats.pages_fetched,
+        "cache_hits": stats.cache_hits,
+        "retries": stats.retries,
+        "valid_records": stats.valid_records,
+        "invalid_records": stats.invalid_records,
+        "failed_pages": len(stats.failed_page_details),
+        "failed_page_details": stats.failed_page_details,
+    }
+    report_file.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return report_file
+
+
 def main() -> None:
     """Extract, validate, and save the first three catalogue pages of books."""
     # Share the cache and request timer so politeness applies across all page types.
-    cache = PageCache(CACHE_DIR)
-    entries = discover_book_entries(page_cache=cache)
-    raw_records = extract_book_details(entries, page_cache=cache)
-    if raw_records:
-        print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
-    print(f"detail_pages={len(raw_records)}")
+    stats = RunStats()
+    cache = PageCache(CACHE_DIR, stats)
+    valid_records: list[BookRecord] = []
+    errors: list[dict[str, object]] = []
+    try:
+        entries = discover_book_entries(page_cache=cache, stats=stats)
+        raw_records = extract_book_details(
+            entries,
+            page_cache=cache,
+            stats=stats,
+        )
+        if raw_records:
+            print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
+        print(f"detail_pages={len(raw_records)}")
 
-    valid_records, errors = validate_records(raw_records)
-    books_file, errors_file = write_json_outputs(valid_records, errors)
-    print(f"valid_records={len(valid_records)}")
-    print(f"invalid_records={len(errors)}")
-    print(f"books_file={books_file}")
-    print(f"errors_file={errors_file}")
+        valid_records, errors = validate_records(raw_records)
+        stats.valid_records = len(valid_records)
+        stats.invalid_records = len(errors)
+        books_file, errors_file = write_json_outputs(valid_records, errors)
+        print(f"valid_records={len(valid_records)}")
+        print(f"invalid_records={len(errors)}")
+        print(f"books_file={books_file}")
+        print(f"errors_file={errors_file}")
+    finally:
+        # Write the report even if an unexpected pipeline error interrupts a run.
+        report_file = write_run_report(stats)
+        print(f"failed_pages={len(stats.failed_page_details)}")
+        print(f"run_report={report_file}")
 
 
 if __name__ == "__main__":

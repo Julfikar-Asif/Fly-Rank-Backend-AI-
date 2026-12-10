@@ -70,10 +70,10 @@ def test_non_200_response_is_not_cached(
     monkeypatch.setattr(
         main.requests,
         "get",
-        lambda *args, **kwargs: SimpleNamespace(status_code=503, content=b"error"),
+        lambda *args, **kwargs: SimpleNamespace(status_code=404, content=b"error"),
     )
 
-    with pytest.raises(requests.HTTPError, match="received HTTP 503"):
+    with pytest.raises(requests.HTTPError, match="received HTTP 404"):
         main.fetch_catalogue_page(cache_file)
 
     assert not cache_file.exists()
@@ -395,3 +395,148 @@ def test_writing_twice_replaces_json_instead_of_appending(
 
     assert len(books) == 1
     assert books[0]["product_url"].startswith("https://")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        requests.Timeout("simulated timeout"),
+        SimpleNamespace(status_code=503, content=b"server error"),
+    ],
+)
+def test_timeout_and_server_error_are_retried_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | SimpleNamespace,
+) -> None:
+    clock = {"now": 0.0}
+    waits: list[float] = []
+    responses = [failure, SimpleNamespace(status_code=200, content=b"<html>ok</html>")]
+    calls = []
+
+    def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock["now"] += seconds
+
+    def fake_get(url, *, headers, timeout):
+        calls.append(url)
+        result = responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    stats = main.RunStats()
+    cache = main.PageCache(tmp_path, stats)
+
+    html = cache.fetch("https://books.toscrape.com/example.html", 1)
+
+    assert html == b"<html>ok</html>"
+    assert len(calls) == 2
+    assert waits == [main.RETRY_DELAY_SECONDS]
+    assert stats.retries == 1
+    assert stats.pages_fetched == 1
+
+
+@pytest.mark.parametrize("status_code", [403, 404])
+def test_forbidden_or_missing_page_is_not_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return SimpleNamespace(status_code=status_code, content=b"not available")
+
+    monkeypatch.setattr(main.requests, "get", fake_get)
+
+    with pytest.raises(requests.HTTPError, match=f"HTTP {status_code}"):
+        main.PageCache(tmp_path).fetch(
+            "https://books.toscrape.com/missing.html",
+            1,
+        )
+
+    assert len(calls) == 1
+
+
+def test_fake_failed_book_keeps_sixty_good_records_and_writes_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    source_page = "https://books.toscrape.com/catalogue/page-1.html"
+    product_html = b"""
+        <article class="product_page">
+          <div class="product_main">
+            <h1>Cached Book</h1>
+            <p class="price_color">&pound;5.00</p>
+            <p class="availability">In stock</p>
+            <p class="star-rating One"></p>
+          </div>
+        </article>
+    """
+    entries = []
+    for book_number in range(60):
+        product_url = (
+            f"https://books.toscrape.com/catalogue/book-{book_number}/index.html"
+        )
+        entries.append((product_url, source_page))
+        page_file = main.detail_cache_path(cache_dir, product_url)
+        page_file.write_bytes(product_html)
+        page_file.with_suffix(".html.fetched_at").write_text(
+            "2026-12-11T00:00:00Z",
+            encoding="utf-8",
+        )
+
+    fake_url = "https://books.toscrape.com/catalogue/fake-missing-book/index.html"
+    entries.append((fake_url, source_page))
+    fake_requests = []
+
+    def fake_get(url, **kwargs):
+        fake_requests.append(url)
+        assert url == fake_url  # Keep the failure simulation completely offline.
+        return SimpleNamespace(status_code=404, content=b"not found")
+
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    stats = main.RunStats()
+    cache = main.PageCache(cache_dir, stats)
+
+    raw_records = main.extract_book_details(
+        entries,
+        cache_dir=cache_dir,
+        page_cache=cache,
+        stats=stats,
+    )
+    valid_records, errors = main.validate_records(raw_records)
+    stats.valid_records = len(valid_records)
+    stats.invalid_records = len(errors)
+    books_file, errors_file = main.write_json_outputs(
+        valid_records,
+        errors,
+        tmp_path / "output",
+    )
+    report_file = main.write_run_report(stats, tmp_path / "output")
+
+    books = json.loads(books_file.read_text(encoding="utf-8"))
+    report = json.loads(report_file.read_text(encoding="utf-8"))
+
+    assert len(raw_records) == 60
+    assert len(books) == 60
+    assert json.loads(errors_file.read_text(encoding="utf-8")) == []
+    assert fake_requests == [fake_url]
+    assert report["valid_records"] == 60
+    assert report["invalid_records"] == 0
+    assert report["failed_pages"] == 1
+    assert report["failed_page_details"] == [
+        {
+            "url": fake_url,
+            "reason": (
+                f"Expected HTTP 200 from {fake_url}; received HTTP 404"
+            ),
+        }
+    ]
