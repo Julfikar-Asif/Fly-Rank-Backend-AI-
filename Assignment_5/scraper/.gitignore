@@ -1,6 +1,7 @@
 # Keep local environments, credentials, and generated Python files out of Git.
 .env
 .venv/
+cache/
 __pycache__/
 .pytest_cache/
 *.py[cod]
