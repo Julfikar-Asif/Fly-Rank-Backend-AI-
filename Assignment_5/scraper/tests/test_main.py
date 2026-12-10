@@ -171,3 +171,134 @@ def test_missing_next_link_before_third_page_is_reported(
 
     with pytest.raises(ValueError, match="page 1 has no next-page link"):
         main.discover_book_urls(cache_dir)
+
+
+def test_extracts_raw_book_fields_from_product_area() -> None:
+    html = b"""
+        <html>
+          <body>
+            <p class="price_color">wrong area price</p>
+            <article class="product_page">
+              <div class="product_main">
+                <h1>A Sample Book</h1>
+                <p class="price_color">&pound;12.34</p>
+                <p class="instock availability">In stock (4 available)</p>
+                <p class="star-rating Three"></p>
+              </div>
+              <div id="product_description" class="sub-header">
+                <h2>Product Description</h2>
+              </div>
+              <p>A short description.</p>
+            </article>
+          </body>
+        </html>
+    """
+    fetched_at = "2026-12-11T00:00:00Z"
+
+    record = main.parse_book_detail(
+        html,
+        "https://books.toscrape.com/catalogue/sample/index.html",
+        "https://books.toscrape.com/catalogue/page-1.html",
+        fetched_at,
+    )
+
+    assert record == {
+        "title": "A Sample Book",
+        "product_url": "https://books.toscrape.com/catalogue/sample/index.html",
+        "price_text": "£12.34",
+        "availability_text": "In stock (4 available)",
+        "rating_text": "Three",
+        "description": "A short description.",
+        "source_page": "https://books.toscrape.com/catalogue/page-1.html",
+        "fetched_at": fetched_at,
+    }
+
+
+def test_missing_product_description_is_recorded_as_null() -> None:
+    html = b"""
+        <article class="product_page">
+          <div class="product_main">
+            <h1>Book without description</h1>
+          </div>
+        </article>
+    """
+
+    record = main.parse_book_detail(
+        html,
+        "https://books.toscrape.com/catalogue/no-description/index.html",
+        "https://books.toscrape.com/catalogue/page-1.html",
+        "2026-12-11T00:00:00Z",
+    )
+
+    assert record["description"] is None
+    assert len(record) == 8
+
+
+def test_detail_cache_preserves_original_fetch_timestamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock_values = iter([100.0, 100.0, 200.0, 200.0])
+    monkeypatch.setattr(main.time, "monotonic", lambda: next(clock_values))
+    monkeypatch.setattr(
+        main.requests,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(
+            status_code=200,
+            content=b"<article class='product_page'></article>",
+        ),
+    )
+    product_url = "https://books.toscrape.com/catalogue/sample/index.html"
+    cache_file = main.detail_cache_path(tmp_path, product_url)
+    cache = main.PageCache(tmp_path)
+
+    html_first, timestamp_first = cache.fetch_with_timestamp(
+        product_url, 1, cache_file
+    )
+    html_cached, timestamp_cached = cache.fetch_with_timestamp(
+        product_url, 1, cache_file
+    )
+
+    assert html_cached == html_first
+    assert timestamp_cached == timestamp_first
+    assert timestamp_first.endswith("Z")
+    assert cache_file.with_suffix(".html.fetched_at").read_text(
+        encoding="utf-8"
+    ) == timestamp_first
+
+
+def test_extract_details_keeps_source_catalogue_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    html = b"""
+        <article class="product_page">
+          <div class="product_main">
+            <h1>Cached Book</h1>
+            <p class="price_color">&pound;5.00</p>
+            <p class="availability">In stock</p>
+            <p class="star-rating One"></p>
+          </div>
+        </article>
+    """
+    product_url = "https://books.toscrape.com/catalogue/cached-book/index.html"
+    source_page = "https://books.toscrape.com/catalogue/page-2.html"
+    cache_file = main.detail_cache_path(tmp_path, product_url)
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_bytes(html)
+    cache_file.with_suffix(".html.fetched_at").write_text(
+        "2026-12-11T00:00:00Z",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        main.requests,
+        "get",
+        lambda *args, **kwargs: pytest.fail("A cached detail page must not fetch"),
+    )
+
+    records = main.extract_book_details(
+        [(product_url, source_page)],
+        cache_dir=tmp_path,
+    )
+
+    assert len(records) == 1
+    assert records[0]["source_page"] == source_page
+    assert records[0]["fetched_at"] == "2026-12-11T00:00:00Z"
