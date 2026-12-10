@@ -70,8 +70,12 @@ on each run, so rerunning does not append duplicate records.
 - Checks for HTTP 200 before parsing a response.
 - Waits at least 0.5 seconds between live requests; cache reads do not contact
   the site or wait.
-- Retries a timeout or HTTP 5xx once after a one-second delay. It does not
-  retry HTTP 403 or 404 responses.
+- Retries timeouts and HTTP 5xx responses up to five total attempts, using
+  exponential backoff with jitter. It honors `Retry-After` delta-seconds and
+  HTTP-date values, including for HTTP 429. HTTP 403 and 404 responses are
+  never retried.
+- Emits JSON-formatted request logs with the URL, status code, attempt number,
+  and retry delay.
 - Logs and skips a page that still fails, then reports failures in
   `output/run-report.json`.
 
