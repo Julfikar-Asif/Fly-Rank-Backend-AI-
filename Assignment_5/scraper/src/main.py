@@ -2,18 +2,25 @@
 
 import hashlib
 import json
+import re
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from pydantic import BaseModel, ConfigDict, HttpUrl, ValidationError, field_validator
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 CACHE_DIR = PROJECT_DIR / "cache"
 CACHE_FILE = CACHE_DIR / "catalogue-page-1.html"
+OUTPUT_DIR = PROJECT_DIR / "output"
+BOOKS_FILE = OUTPUT_DIR / "books.json"
+ERRORS_FILE = OUTPUT_DIR / "errors.json"
 CATALOGUE_URL = "https://books.toscrape.com/"
 USER_AGENT = (
     "FlyRankAssignment5/1.0 "
@@ -22,6 +29,44 @@ USER_AGENT = (
 REQUEST_TIMEOUT_SECONDS = 10
 MIN_REQUEST_INTERVAL_SECONDS = 0.5
 CATALOGUE_PAGE_LIMIT = 3
+PRICE_PATTERN = re.compile(r"^£\s*(\d+(?:\.\d{1,2})?)$")
+
+
+class BookRecord(BaseModel):
+    """Validated shape of a normalized book record written to books.json."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str
+    product_url: HttpUrl
+    price_text: str
+    price_gbp: float
+    availability_text: str
+    rating_text: Literal["One", "Two", "Three", "Four", "Five"]
+    description: str | None = None
+    source_page: HttpUrl
+    fetched_at: datetime
+
+    @field_validator("title", "price_text", "availability_text")
+    @classmethod
+    def required_text_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value
+
+    @field_validator("product_url", "source_page")
+    @classmethod
+    def urls_must_use_https(cls, value: HttpUrl) -> HttpUrl:
+        if value.scheme != "https":
+            raise ValueError("URL must use https")
+        return value
+
+    @field_validator("price_gbp")
+    @classmethod
+    def price_must_be_finite_and_non_negative(cls, value: float) -> float:
+        if value < 0 or not float("-inf") < value < float("inf"):
+            raise ValueError("price_gbp must be a finite, non-negative number")
+        return value
 
 
 class PageCache:
@@ -245,15 +290,91 @@ def extract_book_details(
     return records
 
 
+def price_text_to_gbp(price_text: str | None) -> float:
+    """Parse a displayed pound price into a numeric GBP value."""
+    if price_text is None:
+        raise ValueError("price_text is missing")
+
+    match = PRICE_PATTERN.fullmatch(price_text.strip())
+    if match is None:
+        raise ValueError(f"Unrecognized GBP price: {price_text!r}")
+
+    # Decimal avoids introducing binary rounding while parsing the text value.
+    return float(Decimal(match.group(1)))
+
+
+def normalize_book_record(raw_record: dict[str, str | None]) -> BookRecord:
+    """Add the numeric price and validate all fields against the Pydantic schema."""
+    normalized_record = {
+        **raw_record,
+        "price_gbp": price_text_to_gbp(raw_record.get("price_text")),
+    }
+    return BookRecord.model_validate(normalized_record)
+
+
+def validate_records(
+    raw_records: list[dict[str, str | None]],
+) -> tuple[list[BookRecord], list[dict[str, object]]]:
+    """Separate valid normalized records from invalid records and their reasons."""
+    valid_records: list[BookRecord] = []
+    errors: list[dict[str, object]] = []
+    seen_product_urls: set[str] = set()
+
+    for raw_record in raw_records:
+        try:
+            record = normalize_book_record(raw_record)
+        except (ValueError, ValidationError) as error:
+            errors.append({"record": raw_record, "reason": str(error)})
+            continue
+
+        # Pydantic validates/normalizes the URL before it is used as the identity.
+        canonical_url = str(record.product_url)
+        if canonical_url in seen_product_urls:
+            continue
+        seen_product_urls.add(canonical_url)
+        valid_records.append(record)
+
+    return valid_records, errors
+
+
+def write_json_outputs(
+    valid_records: list[BookRecord],
+    errors: list[dict[str, object]],
+    output_dir: Path = OUTPUT_DIR,
+) -> tuple[Path, Path]:
+    """Overwrite the JSON outputs so reruns replace records instead of appending."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    books_file = output_dir / "books.json"
+    errors_file = output_dir / "errors.json"
+
+    books_data = [record.model_dump(mode="json") for record in valid_records]
+    books_file.write_text(
+        json.dumps(books_data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    errors_file.write_text(
+        json.dumps(errors, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return books_file, errors_file
+
+
 def main() -> None:
-    """Discover books, extract details, and print one sample raw record."""
+    """Extract, validate, and save the first three catalogue pages of books."""
     # Share the cache and request timer so politeness applies across all page types.
     cache = PageCache(CACHE_DIR)
     entries = discover_book_entries(page_cache=cache)
-    records = extract_book_details(entries, page_cache=cache)
-    if records:
-        print(json.dumps(records[0], indent=2, ensure_ascii=False))
-    print(f"detail_pages={len(records)}")
+    raw_records = extract_book_details(entries, page_cache=cache)
+    if raw_records:
+        print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
+    print(f"detail_pages={len(raw_records)}")
+
+    valid_records, errors = validate_records(raw_records)
+    books_file, errors_file = write_json_outputs(valid_records, errors)
+    print(f"valid_records={len(valid_records)}")
+    print(f"invalid_records={len(errors)}")
+    print(f"books_file={books_file}")
+    print(f"errors_file={errors_file}")
 
 
 if __name__ == "__main__":

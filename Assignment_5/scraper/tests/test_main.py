@@ -1,9 +1,11 @@
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import requests
+from pydantic import ValidationError
 
 main_path = Path(__file__).resolve().parents[1] / "src" / "main.py"
 main_spec = importlib.util.spec_from_file_location("scraper_main", main_path)
@@ -302,3 +304,94 @@ def test_extract_details_keeps_source_catalogue_page(
     assert len(records) == 1
     assert records[0]["source_page"] == source_page
     assert records[0]["fetched_at"] == "2026-12-11T00:00:00Z"
+
+
+def valid_raw_record(**overrides: str | None) -> dict[str, str | None]:
+    """Build a known-good raw detail record and allow one field to be varied."""
+    record: dict[str, str | None] = {
+        "title": "A Sample Book",
+        "product_url": "https://books.toscrape.com/catalogue/sample/index.html",
+        "price_text": "£51.77",
+        "availability_text": "In stock (22 available)",
+        "rating_text": "Three",
+        "description": None,
+        "source_page": "https://books.toscrape.com/catalogue/page-1.html",
+        "fetched_at": "2026-12-11T00:00:00Z",
+    }
+    record.update(overrides)
+    return record
+
+
+def test_normalizes_price_and_keeps_original_text() -> None:
+    record = main.normalize_book_record(valid_raw_record())
+
+    assert record.price_text == "£51.77"
+    assert record.price_gbp == 51.77
+    assert record.description is None
+
+
+@pytest.mark.parametrize("price_text", ["$51.77", "£abc", "£51.777", ""])
+def test_invalid_price_is_rejected(price_text: str) -> None:
+    with pytest.raises(ValueError, match="Unrecognized GBP price"):
+        main.normalize_book_record(valid_raw_record(price_text=price_text))
+
+
+@pytest.mark.parametrize(
+    ("field", "url"),
+    [
+        ("product_url", "http://books.toscrape.com/book/index.html"),
+        ("source_page", "http://books.toscrape.com/catalogue/page-1.html"),
+    ],
+)
+def test_schema_rejects_non_https_urls(field: str, url: str) -> None:
+    with pytest.raises(ValidationError, match="URL must use https"):
+        main.normalize_book_record(valid_raw_record(**{field: url}))
+
+
+def test_validation_keeps_one_record_per_canonical_product_url() -> None:
+    first = valid_raw_record()
+    duplicate = valid_raw_record(title="Duplicate copy")
+
+    records, errors = main.validate_records([first, duplicate])
+
+    assert len(records) == 1
+    assert records[0].title == "A Sample Book"
+    assert errors == []
+
+
+def test_invalid_records_are_written_to_errors_not_books(
+    tmp_path: Path,
+) -> None:
+    valid_records, errors = main.validate_records(
+        [
+            valid_raw_record(),
+            valid_raw_record(price_text="$51.77"),
+        ]
+    )
+
+    books_file, errors_file = main.write_json_outputs(
+        valid_records,
+        errors,
+        tmp_path / "output",
+    )
+    books = json.loads(books_file.read_text(encoding="utf-8"))
+    rejected = json.loads(errors_file.read_text(encoding="utf-8"))
+
+    assert len(books) == 1
+    assert books[0]["price_gbp"] == 51.77
+    assert rejected[0]["record"]["price_text"] == "$51.77"
+    assert "Unrecognized GBP price" in rejected[0]["reason"]
+
+
+def test_writing_twice_replaces_json_instead_of_appending(
+    tmp_path: Path,
+) -> None:
+    record = main.normalize_book_record(valid_raw_record())
+    output_dir = tmp_path / "output"
+
+    books_file, _ = main.write_json_outputs([record], [], output_dir)
+    main.write_json_outputs([record], [], output_dir)
+    books = json.loads(books_file.read_text(encoding="utf-8"))
+
+    assert len(books) == 1
+    assert books[0]["product_url"].startswith("https://")
