@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -404,10 +406,11 @@ def test_writing_twice_replaces_json_instead_of_appending(
         SimpleNamespace(status_code=503, content=b"server error"),
     ],
 )
-def test_timeout_and_server_error_are_retried_once(
+def test_timeout_and_server_error_are_retried(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: Exception | SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = {"now": 0.0}
     waits: list[float] = []
@@ -427,21 +430,152 @@ def test_timeout_and_server_error_are_retried_once(
 
     monkeypatch.setattr(main.time, "monotonic", lambda: clock["now"])
     monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main.random, "uniform", lambda low, high: high)
     monkeypatch.setattr(main.requests, "get", fake_get)
     stats = main.RunStats()
     cache = main.PageCache(tmp_path, stats)
 
-    html = cache.fetch("https://books.toscrape.com/example.html", 1)
+    with caplog.at_level(logging.INFO, logger=main.LOGGER.name):
+        html = cache.fetch("https://books.toscrape.com/example.html", 1)
 
     assert html == b"<html>ok</html>"
     assert len(calls) == 2
-    assert waits == [main.RETRY_DELAY_SECONDS]
+    assert waits == [main.RETRY_BASE_DELAY_SECONDS]
     assert stats.retries == 1
     assert stats.pages_fetched == 1
+    log_events = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == main.LOGGER.name
+    ]
+    assert any(
+        event["event"] == "retry_scheduled"
+        and event["url"] == "https://books.toscrape.com/example.html"
+        and event["attempt"] == 1
+        and event["status_code"] == (
+            503 if isinstance(failure, SimpleNamespace) else None
+        )
+        for event in log_events
+    )
 
 
-@pytest.mark.parametrize("status_code", [403, 404])
-def test_forbidden_or_missing_page_is_not_retried(
+def test_transient_failures_use_exponential_jitter_up_to_five_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 0.0}
+    waits: list[float] = []
+    responses = [
+        SimpleNamespace(status_code=503, content=b"server error", headers={})
+        for _ in range(main.MAX_REQUEST_ATTEMPTS - 1)
+    ]
+    responses.append(
+        SimpleNamespace(status_code=200, content=b"<html>ok</html>", headers={})
+    )
+
+    def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main.random, "uniform", lambda low, high: high)
+    monkeypatch.setattr(
+        main.requests,
+        "get",
+        lambda *args, **kwargs: responses.pop(0),
+    )
+    stats = main.RunStats()
+
+    response = main.PageCache(tmp_path, stats)._request_page(
+        "https://books.toscrape.com/retry.html"
+    )
+
+    assert response.status_code == 200
+    assert len(waits) == main.MAX_REQUEST_ATTEMPTS - 1
+    assert waits == [1.0, 2.0, 4.0, 8.0]
+    assert stats.retries == main.MAX_REQUEST_ATTEMPTS - 1
+
+
+def test_five_failed_attempts_stop_without_a_sixth_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 0.0}
+    waits: list[float] = []
+    calls = []
+
+    def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock["now"] += seconds
+
+    def fake_get(*args, **kwargs):
+        calls.append(args[0])
+        return SimpleNamespace(status_code=503, content=b"server error", headers={})
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main.random, "uniform", lambda low, high: high)
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    stats = main.RunStats()
+    url = "https://books.toscrape.com/unavailable.html"
+
+    with pytest.raises(requests.HTTPError, match="received HTTP 503"):
+        main.PageCache(tmp_path, stats)._request_page(url)
+
+    assert calls == [url] * main.MAX_REQUEST_ATTEMPTS
+    assert waits == [1.0, 2.0, 4.0, 8.0]
+    assert stats.retries == main.MAX_REQUEST_ATTEMPTS - 1
+
+
+def test_retry_after_seconds_allow_rate_limit_retry_and_override_jitter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 0.0}
+    waits: list[float] = []
+    responses = [
+        SimpleNamespace(
+            status_code=429,
+            content=b"server error",
+            headers={"Retry-After": "10"},
+        ),
+        SimpleNamespace(status_code=200, content=b"<html>ok</html>", headers={}),
+    ]
+
+    def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main.random, "uniform", lambda low, high: low)
+    monkeypatch.setattr(
+        main.requests,
+        "get",
+        lambda *args, **kwargs: responses.pop(0),
+    )
+
+    response = main.PageCache(tmp_path)._request_page(
+        "https://books.toscrape.com/retry-after.html"
+    )
+
+    assert response.status_code == 200
+    assert waits == [10.0]
+
+
+def test_parse_retry_after_accepts_http_dates_and_rejects_invalid_values() -> None:
+    now = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+
+    assert (
+        main.parse_retry_after("Fri, 11 Dec 2026 00:00:05 GMT", now)
+        == 5.0
+    )
+    assert main.parse_retry_after("not a date", now) is None
+
+
+@pytest.mark.parametrize("status_code", [403, 404, 429])
+def test_forbidden_missing_or_unadvised_rate_limit_is_not_retried(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     status_code: int,

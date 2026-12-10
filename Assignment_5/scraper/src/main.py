@@ -2,11 +2,15 @@
 
 import hashlib
 import json
+import logging
+import math
+import random
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin
@@ -30,9 +34,12 @@ USER_AGENT = (
 )
 REQUEST_TIMEOUT_SECONDS = 10
 MIN_REQUEST_INTERVAL_SECONDS = 0.5
-RETRY_DELAY_SECONDS = 1.0
+MAX_REQUEST_ATTEMPTS = 5
+RETRY_BASE_DELAY_SECONDS = 1.0
+RETRY_MAX_DELAY_SECONDS = 30.0
 CATALOGUE_PAGE_LIMIT = 3
 PRICE_PATTERN = re.compile(r"^£\s*(\d+(?:\.\d{1,2})?)$")
+LOGGER = logging.getLogger(__name__)
 
 
 class BookRecord(BaseModel):
@@ -98,6 +105,56 @@ def current_utc_timestamp() -> str:
     )
 
 
+def parse_retry_after(
+    value: str | None,
+    now: datetime | None = None,
+) -> float | None:
+    """Parse Retry-After as delay seconds or an HTTP date."""
+    if value is None:
+        return None
+
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        current_time = now or datetime.now(timezone.utc)
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - current_time).total_seconds())
+
+    if not math.isfinite(delay) or delay < 0:
+        return None
+    return delay
+
+
+def log_request_event(
+    event: str,
+    url: str,
+    attempt: int,
+    status_code: int | None,
+    **details: object,
+) -> None:
+    """Emit one JSON-formatted log line with request context."""
+    LOGGER.info(
+        "%s",
+        json.dumps(
+            {
+                "event": event,
+                "url": url,
+                "status_code": status_code,
+                "attempt": attempt,
+                **details,
+            },
+            sort_keys=True,
+        ),
+    )
+
+
 class PageCache:
     """Fetch catalogue pages once and reuse their saved HTML on later runs."""
 
@@ -159,8 +216,8 @@ class PageCache:
         return html, fetched_at
 
     def _request_page(self, url: str) -> requests.Response:
-        """Request once, retrying a timeout or 5xx response one time."""
-        for attempt in range(2):
+        """Fetch a page, retrying timeouts and 5xx responses up to five times."""
+        for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
             if self.last_request_finished is not None:
                 # Apply the same minimum spacing to original requests and retries.
                 elapsed = time.monotonic() - self.last_request_finished
@@ -175,38 +232,105 @@ class PageCache:
                     headers={"User-Agent": USER_AGENT},
                     timeout=REQUEST_TIMEOUT_SECONDS,
                 )
-            except requests.Timeout:
+            except requests.Timeout as error:
                 self.last_request_finished = time.monotonic()
-                if attempt == 0:
-                    self._wait_before_retry(url, "request timed out")
+                log_request_event(
+                    "request_timeout",
+                    url,
+                    attempt,
+                    None,
+                    error=str(error),
+                )
+                if attempt < MAX_REQUEST_ATTEMPTS:
+                    self._wait_before_retry(
+                        url,
+                        attempt,
+                        "request timed out",
+                        None,
+                    )
                     continue
                 raise
 
             # Count time from the end of the network request, including failures.
             self.last_request_finished = time.monotonic()
-            if 500 <= response.status_code <= 599 and attempt == 0:
+            if response.status_code == 200:
+                log_request_event(
+                    "request_succeeded",
+                    url,
+                    attempt,
+                    response.status_code,
+                )
+                return response
+
+            log_request_event(
+                "request_failed",
+                url,
+                attempt,
+                response.status_code,
+            )
+            retry_after = parse_retry_after(
+                getattr(response, "headers", {}).get("Retry-After")
+            )
+            retryable_status = (
+                500 <= response.status_code <= 599
+                or (response.status_code == 429 and retry_after is not None)
+            )
+            if (
+                retryable_status and attempt < MAX_REQUEST_ATTEMPTS
+            ):
                 self._wait_before_retry(
-                    url, f"server returned HTTP {response.status_code}"
+                    url,
+                    attempt,
+                    f"server returned HTTP {response.status_code}",
+                    response.status_code,
+                    retry_after,
                 )
                 continue
 
-            if response.status_code != 200:
-                # In particular, do not retry 403 or 404 responses.
-                raise requests.HTTPError(
-                    f"Expected HTTP 200 from {url}; "
-                    f"received HTTP {response.status_code}",
-                    response=response,
-                )
-            return response
+            # In particular, do not retry 403 or 404 responses.
+            raise requests.HTTPError(
+                f"Expected HTTP 200 from {url}; "
+                f"received HTTP {response.status_code}",
+                response=response,
+            )
 
         raise RuntimeError(f"Request retry loop ended unexpectedly for {url}")
 
-    def _wait_before_retry(self, url: str, reason: str) -> None:
-        """Log and delay before the single permitted retry."""
-        print(f"RETRY: {url}: {reason}; trying once more")
+    def _wait_before_retry(
+        self,
+        url: str,
+        attempt: int,
+        reason: str,
+        status_code: int | None,
+        retry_after: float | None = None,
+    ) -> None:
+        """Wait with exponential jitter, honoring any server Retry-After."""
+        backoff_ceiling = min(
+            RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1)),
+            RETRY_MAX_DELAY_SECONDS,
+        )
+        delay = random.uniform(0.0, backoff_ceiling)
+        if retry_after is not None:
+            delay = max(delay, retry_after)
+
+        print(
+            f"RETRY: {url}: {reason}; "
+            f"trying attempt {attempt + 1}/{MAX_REQUEST_ATTEMPTS}"
+        )
+        log_request_event(
+            "retry_scheduled",
+            url,
+            attempt,
+            status_code,
+            next_attempt=attempt + 1,
+            max_attempts=MAX_REQUEST_ATTEMPTS,
+            delay_seconds=round(delay, 3),
+            retry_after_seconds=retry_after,
+            reason=reason,
+        )
         if self.stats is not None:
             self.stats.retries += 1
-        time.sleep(RETRY_DELAY_SECONDS)
+        time.sleep(delay)
 
 
 def fetch_catalogue_page(cache_file: Path = CACHE_FILE) -> bytes:
@@ -464,6 +588,7 @@ def write_run_report(
 
 def main() -> None:
     """Extract, validate, and save the first three catalogue pages of books."""
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     # Share the cache and request timer so politeness applies across all page types.
     stats = RunStats()
     cache = PageCache(CACHE_DIR, stats)
