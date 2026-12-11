@@ -1,0 +1,60 @@
+[
+  {
+    "case_type": "typical",
+    "text": "I was charged twice for my monthly plan.",
+    "expected_category": "billing",
+    "expected_team": "billing",
+    "expected_urgency": "normal"
+  },
+  {
+    "case_type": "typical",
+    "text": "Please refund the extra invoice payment.",
+    "expected_category": "billing",
+    "expected_team": "billing",
+    "expected_urgency": "normal"
+  },
+  {
+    "case_type": "typical",
+    "text": "The app crashes whenever I open settings.",
+    "expected_category": "bug",
+    "expected_team": "engineering",
+    "expected_urgency": "normal"
+  },
+  {
+    "case_type": "typical",
+    "text": "Login is broken after the latest update.",
+    "expected_category": "bug",
+    "expected_team": "engineering",
+    "expected_urgency": "normal"
+  },
+  {
+    "case_type": "typical",
+    "text": "Please add a dark mode to the dashboard.",
+    "expected_category": "feature",
+    "expected_team": "product",
+    "expected_urgency": "low"
+  },
+  {
+    "case_type": "typical",
+    "text": "Can you enhance export to include PDF format?",
+    "expected_category": "feature",
+    "expected_team": "product",
+    "expected_urgency": "low"
+  },
+  {
+    "case_type": "ambiguous",
+    "text": "It stopped working.",
+    "expected_category": "other",
+    "expected_team": "support",
+    "expected_urgency": "low",
+    "expected_confidence_below": 0.5
+  },
+  {
+    "case_type": "uncertain",
+    "text": "I am not sure what I need, but something about my account seems wrong.",
+    "expected_category": "other",
+    "expected_team": "support",
+    "expected_urgency": "low",
+    "expected_confidence_below": 0.5
+  }
+]

@@ -112,6 +112,7 @@ def test_eval_cases_are_loadable():
     # The hand-labelled examples are kept separate from test code for evaluation.
     cases = json.loads((Path(__file__).parents[1] / "evals" / "cases.json").read_text(encoding="utf-8"))
     assert len(cases) == 8
+    assert {case["case_type"] for case in cases} >= {"ambiguous", "uncertain"}
 
 
 def test_prompt_has_required_sections_in_order():
@@ -127,7 +128,14 @@ def test_prompt_has_required_sections_in_order():
 
     positions = [prompt.index(section) for section in sections]
     assert positions == sorted(positions)
-    assert all(example in prompt for example in ("Typical input:", "Ambiguous input:", "Hostile input:"))
+    assert all(
+        example in prompt
+        for example in (
+            "Typical feature request:",
+            "Ambiguous input:",
+            "Hostile and unclear input:",
+        )
+    )
 
 
 def test_model_call_uses_prompt_and_json_encoded_user_message(monkeypatch, caplog):
@@ -181,7 +189,7 @@ def test_model_call_uses_prompt_and_json_encoded_user_message(monkeypatch, caplo
         if record.name == "src.llm.client"
     ]
     assert len(usage_logs) == 1
-    assert usage_logs[0]["prompt_version"] == "triage-v1"
+    assert usage_logs[0]["prompt_version"] == "triage-v2"
     assert usage_logs[0]["model"] == "gemma3:1b"
     assert usage_logs[0]["input_tokens"] == 12
     assert usage_logs[0]["output_tokens"] == 7
@@ -294,7 +302,7 @@ def test_failed_repair_returns_422_and_quarantines_model_output(monkeypatch, tmp
     assert record["input"] == "Please classify this."
     assert record["raw_output"] == rejected
     assert record["repair_output"] == still_rejected
-    assert record["prompt_version"] == "triage-v1"
+    assert record["prompt_version"] == "triage-v2"
     assert "category" in record["error"]
     assert "confidence" in record["error"]
 
@@ -312,6 +320,47 @@ def test_client_timeout_and_sdk_retries_are_explicit(monkeypatch):
 
     assert client_options["timeout"] == 30
     assert client_options["max_retries"] == 0
+
+
+def test_policy_corrects_urgency_and_caps_uncertain_confidence():
+    bug_result = llm_client.TriageResult(
+        category="bug",
+        urgency="high",
+        suggested_team="engineering",
+        confidence=0.9,
+        reason="A bug is reported.",
+    )
+    unclear_result = llm_client.TriageResult(
+        category="other",
+        urgency="high",
+        suggested_team="support",
+        confidence=0.8,
+        reason="The issue is unclear.",
+    )
+
+    bug = llm_client.apply_triage_policy("The app crashes.", bug_result)
+    unclear = llm_client.apply_triage_policy(
+        "I am not sure what is wrong with my account.",
+        unclear_result,
+    )
+
+    assert bug.urgency == "normal"
+    assert unclear.urgency == "low"
+    assert unclear.confidence == 0.49
+
+
+def test_explicit_urgent_signal_preserves_high_urgency():
+    result = llm_client.TriageResult(
+        category="bug",
+        urgency="normal",
+        suggested_team="engineering",
+        confidence=0.9,
+        reason="A service outage is reported.",
+    )
+
+    answer = llm_client.apply_triage_policy("Urgent service outage affecting all users.", result)
+
+    assert answer.urgency == "high"
 
 
 def test_kill_switch_returns_stub_without_provider_call_or_call_log(

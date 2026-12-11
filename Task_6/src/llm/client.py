@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from .schema import TriageResult
 
 
-PROMPT_PATH = Path(__file__).resolve().parents[2] / "prompts" / "triage-v1.md"
+PROMPT_PATH = Path(__file__).resolve().parents[2] / "prompts" / "triage-v2.md"
 QUARANTINE_PATH = Path(__file__).resolve().parents[2] / "logs" / "quarantine.jsonl"
 logger = logging.getLogger(__name__)
 
@@ -159,6 +159,55 @@ def parse_json_object(raw: str) -> dict[str, object]:
 def validate_result(raw: str) -> TriageResult:
     """Parse and validate model output against the closed TriageResult contract."""
     return TriageResult.model_validate(parse_json_object(raw))
+
+
+def apply_triage_policy(text: str, result: TriageResult) -> TriageResult:
+    """Keep urgency and uncertainty rules deterministic after validating model output."""
+    lowered = text.lower()
+    explicit_high_urgency = any(
+        phrase in lowered
+        for phrase in (
+            "urgent",
+            "emergency",
+            "security breach",
+            "hacked",
+            "outage",
+            "service is down",
+            "all users are down",
+        )
+    )
+    if explicit_high_urgency:
+        urgency = "high"
+    elif result.category in {"billing", "bug"}:
+        urgency = "normal"
+    else:
+        urgency = "low"
+
+    uncertainty_markers = (
+        "not sure",
+        "don't know",
+        "do not know",
+        "can't explain",
+        "cannot explain",
+        "stopped working",
+        "something seems wrong",
+        "something about my account seems wrong",
+    )
+    is_underspecified = len(lowered.split()) <= 3 or any(
+        marker in lowered for marker in uncertainty_markers
+    )
+    confidence = result.confidence
+    if result.category == "other" and is_underspecified:
+        confidence = min(confidence, 0.49)
+
+    # These are deterministic product rules, not model judgments; keep them stable in the API.
+    return TriageResult.model_validate(
+        {
+            **result.model_dump(),
+            "urgency": urgency,
+            "confidence": confidence,
+        }
+    )
 
 
 def stub_result(text: str) -> TriageResult:
@@ -315,7 +364,7 @@ def triage_with_llm(text: str) -> TriageResult:
         raw = call_model_with_retry(client, messages, metrics)
 
         try:
-            return validate_result(raw)
+            return apply_triage_policy(text, validate_result(raw))
         except (ValidationError, ValueError, json.JSONDecodeError) as first_error:
             repair_messages = [
                 {"role": "system", "content": prompt},
@@ -342,7 +391,7 @@ def triage_with_llm(text: str) -> TriageResult:
                 )
                 raise
             try:
-                return validate_result(repaired)
+                return apply_triage_policy(text, validate_result(repaired))
             except (ValidationError, ValueError, json.JSONDecodeError) as repair_error:
                 quarantine_output(
                     text=text,
