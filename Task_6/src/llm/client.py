@@ -14,10 +14,19 @@ from .schema import TriageResult
 
 
 PROMPT_PATH = Path(__file__).resolve().parents[2] / "prompts" / "triage-v1.md"
+QUARANTINE_PATH = Path(__file__).resolve().parents[2] / "logs" / "quarantine.jsonl"
 
 
 class LLMError(RuntimeError):
     """Raised when an LLM provider cannot produce a valid answer."""
+
+
+class ModelOutputQuarantinedError(LLMError):
+    """Raised when invalid model output remains invalid after one repair."""
+
+
+class QuarantineWriteError(RuntimeError):
+    """Raised when a failed model response cannot be written to quarantine."""
 
 
 def is_stub_enabled() -> bool:
@@ -53,19 +62,38 @@ def encode_user_message(text: str) -> str:
 
 
 def parse_json_object(raw: str) -> dict[str, object]:
-    """Accept one JSON object, including an optional Markdown code fence."""
+    """Extract one JSON object from plain output, prose, or a Markdown code fence."""
     text = raw.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    fenced = re.search(
+        r"```(?:json)?\s*(.*?)\s*```",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
     if fenced:
         text = fenced.group(1).strip()
 
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"invalid JSON: {error}") from error
-    if not isinstance(value, dict):
-        raise ValueError("model answer must be a JSON object")
-    return value
+    decoder = json.JSONDecoder()
+    if text.startswith(("{", "[")):
+        try:
+            value, _ = decoder.raw_decode(text)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid JSON: {error}") from error
+        if not isinstance(value, dict):
+            raise ValueError("model answer must be a JSON object")
+        return value
+
+    # A short preamble is allowed; raw_decode finds the complete object without
+    # being confused by braces nested inside strings or objects.
+    for index, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            return value
+    raise ValueError("model answer does not contain a valid JSON object")
 
 
 def validate_result(raw: str) -> TriageResult:
@@ -95,9 +123,7 @@ def call_model_once(client: OpenAI, messages: list[dict[str, str]]) -> str:
         response_format={"type": "json_object"},
     )
     content = response.choices[0].message.content
-    if not content:
-        raise LLMError("model returned an empty answer")
-    return content
+    return content or ""
 
 
 def is_retriable(error: Exception) -> bool:
@@ -136,6 +162,31 @@ def call_model_with_retry(client: OpenAI, prompt: str, text: str) -> str:
     raise LLMError("model call failed")
 
 
+def quarantine_output(
+    *,
+    text: str,
+    raw_output: str,
+    repair_output: str | None,
+    error: str,
+) -> None:
+    """Append rejected model content and its context to the local JSONL quarantine."""
+    record = {
+        "input": text,
+        "raw_output": raw_output,
+        "repair_output": repair_output,
+        "error": error,
+        "prompt_version": PROMPT_PATH.stem,
+    }
+    try:
+        QUARANTINE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with QUARANTINE_PATH.open("a", encoding="utf-8") as quarantine_file:
+            quarantine_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except (OSError, UnicodeError) as write_error:
+        raise QuarantineWriteError(
+            "Could not write the rejected model output to quarantine."
+        ) from write_error
+
+
 def triage_with_llm(text: str) -> TriageResult:
     """Call Ollama once, repair malformed output once, then validate or quarantine."""
     if is_stub_enabled():
@@ -155,8 +206,8 @@ def triage_with_llm(text: str) -> TriageResult:
             {
                 "role": "user",
                 "content": (
-                    "Your previous answer did not satisfy the required JSON schema. "
-                    f"Validation error: {first_error}. Return only a corrected JSON object."
+                    "Your previous answer was rejected for this reason: "
+                    f"{first_error}. Return only corrected JSON matching the schema."
                 ),
             },
         ]
@@ -164,8 +215,27 @@ def triage_with_llm(text: str) -> TriageResult:
         try:
             repaired = call_model_once(client, repair_messages)
         except Exception as error:
-            raise LLMError(f"model repair call failed: {error}") from error
+            quarantine_output(
+                text=text,
+                raw_output=raw,
+                repair_output=None,
+                error=f"Repair call failed: {error}",
+            )
+            raise ModelOutputQuarantinedError(
+                "model repair call failed; the rejected output was quarantined"
+            ) from error
         try:
             return validate_result(repaired)
         except (ValidationError, ValueError, json.JSONDecodeError) as repair_error:
-            raise LLMError(f"model answer failed validation after repair: {repair_error}") from repair_error
+            quarantine_output(
+                text=text,
+                raw_output=raw,
+                repair_output=repaired,
+                error=(
+                    f"Initial validation error: {first_error}; "
+                    f"repair validation error: {repair_error}"
+                ),
+            )
+            raise ModelOutputQuarantinedError(
+                "model answer remained invalid after one repair and was quarantined"
+            ) from repair_error
