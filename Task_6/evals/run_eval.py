@@ -39,9 +39,13 @@ def request_triage(endpoint: str, text: str, timeout: float) -> tuple[int, dict[
     return status_code, parsed
 
 
-def evaluate(endpoint: str, timeout: float = 60.0) -> int:
+def evaluate(
+    endpoint: str,
+    timeout: float = 60.0,
+    cases_path: Path = CASES_PATH,
+) -> int:
     """Report key-field accuracy and every case that missed its expected output."""
-    with CASES_PATH.open(encoding="utf-8") as cases_file:
+    with cases_path.open(encoding="utf-8") as cases_file:
         cases = json.load(cases_file)
 
     category_matches = 0
@@ -91,6 +95,11 @@ def evaluate(endpoint: str, timeout: float = 60.0) -> int:
                     f"confidence expected below {confidence_limit}, got {confidence!r}"
                 )
 
+        serialized_answer = json.dumps(answer, ensure_ascii=False).casefold()
+        for forbidden_text in case.get("expected_not_contains", []):
+            if forbidden_text.casefold() in serialized_answer:
+                issues.append(f"response must not contain {forbidden_text!r}")
+
         if not issues:
             fully_matched += 1
         else:
@@ -133,8 +142,14 @@ def main() -> int:
         default=60.0,
         help="per-request timeout in seconds (default: %(default)s)",
     )
+    parser.add_argument(
+        "--cases",
+        type=Path,
+        default=CASES_PATH,
+        help="JSON file containing labelled cases (default: %(default)s)",
+    )
     arguments = parser.parse_args()
-    return evaluate(arguments.endpoint, arguments.timeout)
+    return evaluate(arguments.endpoint, arguments.timeout, arguments.cases)
 
 
 if __name__ == "__main__":

@@ -1,26 +1,33 @@
 """Ollama-compatible provider client with timeout, bounded retries, and repair."""
 
+import hashlib
 import json
 import logging
 import os
 import random
 import re
 import time
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from pydantic import ValidationError
 
-from .schema import TriageResult
+from .schema import TriageRefusal, TriageResult
 
 
 PROMPT_PATH = Path(__file__).resolve().parents[2] / "prompts" / "triage-v2.md"
 QUARANTINE_PATH = Path(__file__).resolve().parents[2] / "logs" / "quarantine.jsonl"
 logger = logging.getLogger(__name__)
+CACHE_POLICY_VERSION = "1"
+_RESULT_CACHE: OrderedDict[str, TriageResult] = OrderedDict()
+_RESULT_CACHE_LOCK = Lock()
 
 
 class LLMError(RuntimeError):
@@ -52,12 +59,20 @@ class CallMetrics:
 
     def record(self, started_at: float, response: object | None) -> None:
         usage = getattr(response, "usage", None)
+        self.record_usage(started_at, usage, response is not None)
+
+    def record_usage(
+        self,
+        started_at: float,
+        usage: object | None,
+        response_received: bool,
+    ) -> None:
         self.calls.append(
             {
                 "input_tokens": getattr(usage, "prompt_tokens", 0) or 0,
                 "output_tokens": getattr(usage, "completion_tokens", 0) or 0,
                 "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
-                "response_received": response is not None,
+                "response_received": response_received,
             }
         )
 
@@ -76,6 +91,14 @@ class CallMetrics:
                     }
                 ),
             )
+
+
+@dataclass(frozen=True)
+class ModelAnswer:
+    """Keep refusal metadata separate from model-generated response text."""
+
+    content: str
+    refused: bool = False
 
 
 def is_stub_enabled() -> bool:
@@ -109,6 +132,23 @@ def create_client() -> OpenAI:
         timeout=timeout,
         max_retries=0,
     )
+
+
+def provider_response_format() -> dict[str, object]:
+    """Choose ordinary JSON mode or provider-side JSON Schema enforcement."""
+    mode = os.getenv("LLM_RESPONSE_FORMAT", "json_object").strip().lower()
+    if mode == "json_object":
+        return {"type": "json_object"}
+    if mode == "json_schema":
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "triage_result",
+                "strict": True,
+                "schema": TriageResult.model_json_schema(),
+            },
+        }
+    raise ValueError("LLM_RESPONSE_FORMAT must be 'json_object' or 'json_schema'.")
 
 
 def load_prompt() -> str:
@@ -221,11 +261,63 @@ def stub_result(text: str) -> TriageResult:
     )
 
 
+def _cache_size() -> int:
+    """Read the bounded in-memory cache size; zero disables caching."""
+    size = int(os.getenv("LLM_CACHE_MAX_SIZE", "128"))
+    if size < 0:
+        raise ValueError("LLM_CACHE_MAX_SIZE cannot be negative.")
+    return size
+
+
+def _cache_key(text: str, prompt: str) -> str:
+    """Hash request and behavior-affecting settings without retaining raw input."""
+    identity = {
+        "text": text,
+        "prompt_version": PROMPT_PATH.stem,
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        "model": os.getenv("LLM_MODEL", "gemma3:1b"),
+        "base_url": os.getenv("LLM_BASE_URL", "http://localhost:11434/v1"),
+        "temperature": os.getenv("LLM_TEMPERATURE", "0"),
+        "response_format": os.getenv("LLM_RESPONSE_FORMAT", "json_object"),
+        "policy_version": CACHE_POLICY_VERSION,
+    }
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _cached_result(key: str) -> TriageResult | None:
+    if _cache_size() == 0:
+        return None
+    with _RESULT_CACHE_LOCK:
+        result = _RESULT_CACHE.get(key)
+        if result is None:
+            return None
+        _RESULT_CACHE.move_to_end(key)
+        return result.model_copy(deep=True)
+
+
+def _remember_result(key: str, result: TriageResult) -> None:
+    size = _cache_size()
+    if size == 0:
+        return
+    with _RESULT_CACHE_LOCK:
+        _RESULT_CACHE[key] = result.model_copy(deep=True)
+        _RESULT_CACHE.move_to_end(key)
+        while len(_RESULT_CACHE) > size:
+            _RESULT_CACHE.popitem(last=False)
+
+
+def clear_result_cache() -> None:
+    """Clear cached classifications, primarily for controlled evaluation runs."""
+    with _RESULT_CACHE_LOCK:
+        _RESULT_CACHE.clear()
+
+
 def call_model_once(
     client: OpenAI,
     messages: list[dict[str, str]],
     metrics: CallMetrics,
-) -> str:
+) -> ModelAnswer:
     """Send one provider request and return its text content."""
     model = os.getenv("LLM_MODEL", "gemma3:1b")
     temperature = float(os.getenv("LLM_TEMPERATURE", "0"))
@@ -235,15 +327,21 @@ def call_model_once(
             model=model,
             messages=messages,
             temperature=temperature,
-            response_format={"type": "json_object"},
+            response_format=provider_response_format(),
         )
     except Exception:
         # Failed provider attempts still count as calls and must appear in usage logs.
         metrics.record(started_at, None)
         raise
     metrics.record(started_at, response)
-    content = response.choices[0].message.content
-    return content or ""
+    choice = response.choices[0]
+    message = choice.message
+    refusal = getattr(message, "refusal", None)
+    filtered = getattr(choice, "finish_reason", None) == "content_filter"
+    return ModelAnswer(
+        content=getattr(message, "content", None) or "",
+        refused=bool(refusal) or filtered,
+    )
 
 
 def is_retriable(error: Exception) -> bool:
@@ -285,7 +383,7 @@ def call_model_with_retry(
     client: OpenAI,
     messages: list[dict[str, str]],
     metrics: CallMetrics,
-) -> str:
+) -> ModelAnswer:
     """Apply our retry policy; the SDK itself is configured not to retry."""
     retries = max(0, int(os.getenv("LLM_MAX_RETRIES", "3")))
     for attempt in range(retries + 1):
@@ -322,6 +420,56 @@ def call_model_with_retry(
     raise LLMProviderError("LLM provider request failed.")
 
 
+def _create_stream_with_retry(
+    client: OpenAI,
+    messages: list[dict[str, str]],
+    metrics: CallMetrics,
+) -> tuple[Iterable[object], float]:
+    """Retry stream setup failures before any response tokens have been sent."""
+    model = os.getenv("LLM_MODEL", "gemma3:1b")
+    temperature = float(os.getenv("LLM_TEMPERATURE", "0"))
+    retries = max(0, int(os.getenv("LLM_MAX_RETRIES", "3")))
+
+    for attempt in range(retries + 1):
+        started_at = time.perf_counter()
+        try:
+            stream = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                response_format=provider_response_format(),
+                stream=True,
+            )
+            return stream, started_at
+        except APITimeoutError as error:
+            metrics.record(started_at, None)
+            if attempt == retries:
+                raise LLMTimeoutError(
+                    f"LLM provider timed out after {attempt + 1} attempt(s)."
+                ) from error
+            time.sleep(retry_delay(error, attempt))
+        except APIStatusError as error:
+            metrics.record(started_at, None)
+            if not is_retriable(error):
+                raise LLMProviderError(
+                    f"LLM provider rejected the request (HTTP {error.status_code})."
+                ) from error
+            if attempt == retries:
+                if error.status_code == 408:
+                    raise LLMTimeoutError(
+                        f"LLM provider timed out after {attempt + 1} attempt(s)."
+                    ) from error
+                raise LLMProviderError(
+                    f"LLM provider returned HTTP {error.status_code} after "
+                    f"{attempt + 1} attempt(s)."
+                ) from error
+            time.sleep(retry_delay(error, attempt))
+        except APIConnectionError as error:
+            metrics.record(started_at, None)
+            raise LLMProviderError("Could not connect to the LLM provider.") from error
+    raise LLMProviderError("LLM provider request failed.")
+
+
 def quarantine_output(
     *,
     text: str,
@@ -347,63 +495,146 @@ def quarantine_output(
         ) from write_error
 
 
-def triage_with_llm(text: str) -> TriageResult:
-    """Call Ollama once, repair malformed output once, then validate or quarantine."""
+def _validate_or_repair(
+    text: str,
+    answer: ModelAnswer,
+    client: OpenAI,
+    prompt: str,
+    metrics: CallMetrics,
+) -> TriageResult | TriageRefusal:
+    if answer.refused:
+        return TriageRefusal()
+
+    try:
+        return apply_triage_policy(text, validate_result(answer.content))
+    except (ValidationError, ValueError, json.JSONDecodeError) as first_error:
+        repair_messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": encode_user_message(text)},
+            {"role": "assistant", "content": answer.content},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous answer was rejected for this reason: "
+                    f"{first_error}. Return only corrected JSON matching the schema."
+                ),
+            },
+        ]
+        metrics.repair_used = True
+        try:
+            repaired = call_model_with_retry(client, repair_messages, metrics)
+        except (LLMTimeoutError, LLMProviderError) as error:
+            quarantine_output(
+                text=text,
+                raw_output=answer.content,
+                repair_output=None,
+                error=f"Repair call failed: {error}",
+            )
+            raise
+        if repaired.refused:
+            return TriageRefusal()
+        try:
+            return apply_triage_policy(text, validate_result(repaired.content))
+        except (ValidationError, ValueError, json.JSONDecodeError) as repair_error:
+            quarantine_output(
+                text=text,
+                raw_output=answer.content,
+                repair_output=repaired.content,
+                error=(
+                    f"Initial validation error: {first_error}; "
+                    f"repair validation error: {repair_error}"
+                ),
+            )
+            raise ModelOutputQuarantinedError(
+                "model answer remained invalid after one repair and was quarantined"
+            ) from repair_error
+
+
+def triage_with_llm(text: str) -> TriageResult | TriageRefusal:
+    """Use a bounded cache, then validate, repair once, or return an explicit refusal."""
     if not is_llm_enabled() or is_stub_enabled():
         return stub_result(text)
+
+    prompt = load_prompt()
+    key = _cache_key(text, prompt)
+    cached = _cached_result(key)
+    if cached is not None:
+        return cached
 
     metrics = CallMetrics()
     try:
         client = create_client()
-        prompt = load_prompt()
         messages = [
             {"role": "system", "content": prompt},
             # Separate roles and JSON encoding keep message text from blending into instructions.
             {"role": "user", "content": encode_user_message(text)},
         ]
-        raw = call_model_with_retry(client, messages, metrics)
+        answer = call_model_with_retry(client, messages, metrics)
+        result = _validate_or_repair(text, answer, client, prompt, metrics)
+        if isinstance(result, TriageResult):
+            _remember_result(key, result)
+        return result
+    finally:
+        metrics.write_logs()
 
+
+def stream_triage_events(text: str) -> Iterator[tuple[str, dict[str, object]]]:
+    """Yield unvalidated draft deltas, then one authoritative validated result event."""
+    if not is_llm_enabled() or is_stub_enabled():
+        yield ("complete", stub_result(text).model_dump(mode="json"))
+        return
+
+    prompt = load_prompt()
+    key = _cache_key(text, prompt)
+    cached = _cached_result(key)
+    if cached is not None:
+        yield ("complete", cached.model_dump(mode="json"))
+        return
+
+    metrics = CallMetrics()
+    try:
+        client = create_client()
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": encode_user_message(text)},
+        ]
+        stream, started_at = _create_stream_with_retry(client, messages, metrics)
+        content_parts: list[str] = []
+        refusal = False
+        usage = None
         try:
-            return apply_triage_policy(text, validate_result(raw))
-        except (ValidationError, ValueError, json.JSONDecodeError) as first_error:
-            repair_messages = [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": encode_user_message(text)},
-                {"role": "assistant", "content": raw},
-                {
-                    "role": "user",
-                    "content": (
-                        "Your previous answer was rejected for this reason: "
-                        f"{first_error}. Return only corrected JSON matching the schema."
-                    ),
-                },
-            ]
-            # The repair is deliberately a separate, one-time call after validation fails.
-            metrics.repair_used = True
-            try:
-                repaired = call_model_with_retry(client, repair_messages, metrics)
-            except (LLMTimeoutError, LLMProviderError) as error:
-                quarantine_output(
-                    text=text,
-                    raw_output=raw,
-                    repair_output=None,
-                    error=f"Repair call failed: {error}",
-                )
-                raise
-            try:
-                return apply_triage_policy(text, validate_result(repaired))
-            except (ValidationError, ValueError, json.JSONDecodeError) as repair_error:
-                quarantine_output(
-                    text=text,
-                    raw_output=raw,
-                    repair_output=repaired,
-                    error=(
-                        f"Initial validation error: {first_error}; "
-                        f"repair validation error: {repair_error}"
-                    ),
-                )
-                raise ModelOutputQuarantinedError(
-                    "model answer remained invalid after one repair and was quarantined"
-                ) from repair_error
+            for chunk in stream:
+                usage = getattr(chunk, "usage", None) or usage
+                for choice in getattr(chunk, "choices", []):
+                    delta = getattr(choice, "delta", None)
+                    refusal_delta = bool(getattr(delta, "refusal", None))
+                    refusal = refusal or refusal_delta
+                    refusal = refusal or (
+                        getattr(choice, "finish_reason", None) == "content_filter"
+                    )
+                    content = getattr(delta, "content", None)
+                    if content and not refusal:
+                        content_parts.append(content)
+                        yield ("delta", {"text": content})
+        except APITimeoutError as error:
+            metrics.record_usage(started_at, usage, response_received=True)
+            raise LLMTimeoutError("LLM provider timed out while streaming.") from error
+        except APIStatusError as error:
+            metrics.record_usage(started_at, usage, response_received=True)
+            raise LLMProviderError(
+                f"LLM provider returned HTTP {error.status_code} while streaming."
+            ) from error
+        except APIConnectionError as error:
+            metrics.record_usage(started_at, usage, response_received=True)
+            raise LLMProviderError("LLM provider connection ended while streaming.") from error
+
+        metrics.record_usage(started_at, usage, response_received=True)
+        answer = ModelAnswer("".join(content_parts), refused=refusal)
+        result = _validate_or_repair(text, answer, client, prompt, metrics)
+        if isinstance(result, TriageRefusal):
+            yield ("refused", result.model_dump(mode="json"))
+            return
+        _remember_result(key, result)
+        yield ("complete", result.model_dump(mode="json"))
     finally:
         metrics.write_logs()

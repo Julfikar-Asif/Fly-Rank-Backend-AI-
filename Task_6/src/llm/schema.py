@@ -37,3 +37,10 @@ class TriageResult(BaseModel):
     suggested_team: Team
     confidence: float = Field(ge=0.0, le=1.0)
     reason: str = Field(min_length=1, max_length=240)
+
+
+class TriageRefusal(BaseModel):
+    """Explicit, safe response when the provider declines a request."""
+
+    status: Literal["refused"] = "refused"
+    reason: str = "The model declined to process this request."

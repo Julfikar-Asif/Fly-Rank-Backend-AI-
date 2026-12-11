@@ -12,11 +12,11 @@ from src.llm.client import (
     QuarantineWriteError,
     triage_with_llm,
 )
-from src.llm.schema import TriageRequest, TriageResult
+from src.llm.schema import TriageRefusal, TriageRequest, TriageResult
 
 
-def triage_message(request: TriageRequest) -> TriageResult:
-    """Convert provider failures into a clear upstream error instead of raw model text."""
+def triage_message(request: TriageRequest) -> TriageResult | TriageRefusal:
+    """Return a validated result or an explicit refusal; map provider failures clearly."""
     try:
         return triage_with_llm(request.text)
     except QuarantineWriteError as error:
