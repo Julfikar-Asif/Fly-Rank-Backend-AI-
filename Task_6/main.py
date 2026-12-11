@@ -1,5 +1,6 @@
 """FastAPI entry point for the Task 6 support-message triage service."""
 
+import logging
 import os
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from src.routes.triage import triage_message
 
 # Load a local .env from the Task_6 directory without overriding shell variables.
 load_dotenv(Path(__file__).with_name(".env"))
+logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(
     title="Task 6 - Ollama Triage API",
